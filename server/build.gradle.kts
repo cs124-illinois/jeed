@@ -31,7 +31,7 @@ configurations.all {
     }
 }
 dependencies {
-    val ktorVersion = "3.6.1"
+    val ktorVersion = "3.6.2"
 
     testJavaagent("com.beyondgrader.resource-agent:agent:$agentVersion")
 

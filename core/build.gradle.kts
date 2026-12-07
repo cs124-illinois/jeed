@@ -39,7 +39,7 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
-    implementation("com.puppycrawl.tools:checkstyle:14.4.0") {
+    implementation("com.puppycrawl.tools:checkstyle:14.5.0") {
         // checkstyle ships slf4j-simple as its binding, which lands a second SLF4J provider in the
         // server's shaded jar alongside logback. Which one wins is then down to ordering, and
         // slf4j-simple ignores logback.xml entirely.
@@ -76,7 +76,7 @@ dependencies {
     // resolves up to this; its bytecode only ever calls the lambda overloads, so that is safe.
     api("io.github.oshai:kotlin-logging:8.0.7")
     // classgraph 6.x is compiled for Java 25 and fails to load on the Java 21 runtime Jeed targets.
-    api("io.github.classgraph:classgraph:4.8.200")
+    api("io.github.classgraph:classgraph:4.8.201")
 
     testImplementation("io.kotest:kotest-runner-junit5:6.2.7")
     testImplementation("com.beyondgrader.resource-agent:agent:$agentVersion")

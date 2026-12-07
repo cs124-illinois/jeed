@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026.12.0
+
+### Changed
+
+- Updated KSP to 2.3.15, checkstyle to 14.5.0, classgraph to 4.8.201, Ktor to 3.6.2, kotlinter to
+  5.7.1 and Gradle to 9.9.3.
+- Kotlin stays at 2.4.21. Kotlin 2.5.0 is out, but ktlint 1.8.0, still the latest release, is
+  binary-incompatible with its compiler: two `KtStubElementTypes` fields changed type and
+  `KtStubElementType` is gone, which breaks ktlint checking, formatting and the Kotlin mutater.
+
 ## 2026.11.1
 
 ### Security
