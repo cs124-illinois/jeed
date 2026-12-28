@@ -271,6 +271,59 @@ gate:
                 runJob = originalRunJob
             }
         }
+        "should drop a queued request when its caller leaves, and keep serving" {
+            val originalGate = gate
+            val originalRunJob = runJob
+            val originalWhenCallerLeaves = whenCallerLeaves
+            val release = CompletableDeferred<Unit>()
+            val started = CompletableDeferred<Unit>()
+            val leave = CompletableDeferred<() -> Unit>()
+            var runs = 0
+            gate = gate(slots = 1)
+            runJob = {
+                runs++
+                started.complete(Unit)
+                release.await()
+                error("done")
+            }
+            // The first request to register is the one that will be running; the second is the one that leaves.
+            var watched = 0
+            whenCallerLeaves = { _, action ->
+                if (++watched == 2) {
+                    leave.complete(action)
+                }
+                {}
+            }
+            val abandonedBefore = abandonedCounter.get()
+            try {
+                testApplication {
+                    application {
+                        jeed()
+                    }
+                    val running = launch { submit().status shouldBe HttpStatusCode.BadRequest }
+                    started.await()
+                    val queued = launch { submit() }
+                    val hangUp = leave.await()
+                    while (gate.of(HIGH_PRIORITY).queued == 0) {
+                        delay(10)
+                    }
+                    hangUp()
+                    while (gate.of(HIGH_PRIORITY).queued != 0) {
+                        delay(10)
+                    }
+                    release.complete(Unit)
+                    running.join()
+                    queued.join()
+                }
+                runs shouldBe 1
+                abandonedCounter.get() shouldBe abandonedBefore + 1
+                gate.snapshot().running shouldBe 0
+            } finally {
+                gate = originalGate
+                runJob = originalRunJob
+                whenCallerLeaves = originalWhenCallerLeaves
+            }
+        }
         "should run jobs off the calling thread" {
             val originalRunJob = runJob
             var thread = ""

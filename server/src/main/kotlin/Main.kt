@@ -22,14 +22,21 @@ import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
+import io.ktor.server.netty.NettyApplicationCall
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import io.netty.channel.ChannelFutureListener
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -109,6 +116,28 @@ data class Unavailable(val error: String, val reason: String, val priority: Stri
 private suspend fun ApplicationCall.respondUnavailable(body: Unavailable) {
     response.headers.append(HttpHeaders.RetryAfter, RETRY_AFTER_SECONDS.toString())
     respond(HttpStatusCode.ServiceUnavailable, body)
+}
+
+/** Why a request's work was cancelled: its caller closed the connection. */
+class CallerLeft : CancellationException("the caller closed the connection")
+
+internal val abandonedCounter = AtomicLong(0)
+
+internal var metrics = Metrics()
+
+/**
+ * Calls [action] if the caller's connection closes, and returns a function that stops watching. Only the
+ * Netty engine can tell; elsewhere, as under the test engine, it does nothing. Tests replace it.
+ */
+internal var whenCallerLeaves: (ApplicationCall, () -> Unit) -> (() -> Unit) = { call, action ->
+    val channel = ((call as? RoutingCall)?.pipelineCall?.engineCall as? NettyApplicationCall)?.context?.channel()
+    if (channel == null) {
+        {}
+    } else {
+        val listener = ChannelFutureListener { action() }
+        channel.closeFuture().addListener(listener);
+        { channel.closeFuture().removeListener(listener) }
+    }
 }
 
 private fun drainAndExit(reason: Watchdog.DrainReason) {
@@ -223,6 +252,9 @@ fun Application.jeed() {
         get("/version") {
             call.respond(VERSION)
         }
+        get("/metrics") {
+            call.respondText(metrics.render(gate, watchdog, callers))
+        }
         // Readiness, separate from /version, which stays the liveness check. See Watchdog.
         get("/ready") {
             val readiness = watchdog.readiness()
@@ -254,18 +286,45 @@ fun Application.jeed() {
             // send new work elsewhere.
             watchdog.draining?.takeIf { it.refusesNewWork }?.also { reason ->
                 logger.warn { "REQUEST $requestId: refused while draining (${reason.name})" }
+                metrics.request(caller.name, callers.priorityFor(caller, call.request.headers[REQUEST_PRIORITY_HEADER]), "draining")
                 call.respondUnavailable(Unavailable("draining", reason.name.lowercase()))
                 return@post
             }
             val priority = callers.priorityFor(caller, call.request.headers[REQUEST_PRIORITY_HEADER])
 
+            var waitTime: Long? = null
+            var slotStart: Long? = null
+            fun record(outcome: String) = metrics.request(
+                caller.name,
+                priority,
+                outcome,
+                waitTime,
+                slotStart?.let { System.currentTimeMillis() - it },
+            )
             try {
                 val runStart = System.currentTimeMillis()
-                val result = gate.withSlot(priority) {
-                    withContext(jobDispatcher) { watchdog.track { runJob(job) } }
+                // A caller that hangs up while its request waits for a slot loses its place, so abandoned work
+                // doesn't run ahead of work somebody is still waiting for. A job that has started runs on.
+                val result = coroutineScope {
+                    val work = async {
+                        gate.withSlot(priority) {
+                            slotStart = System.currentTimeMillis()
+                            waitTime = slotStart - runStart
+                            // Not cancellable: the sandbox can't abandon a task part-way, and the slot has to
+                            // stay held for as long as the work really runs.
+                            withContext(NonCancellable + jobDispatcher) { watchdog.track { runJob(job) } }
+                        }
+                    }
+                    val stopWatching = whenCallerLeaves(call) { work.cancel(CallerLeft()) }
+                    try {
+                        work.await()
+                    } finally {
+                        stopWatching()
+                    }
                 }
                 val runTime = System.currentTimeMillis() - runStart
                 currentStatus.lastRequest = Instant.now()
+                record("ok")
 
                 val respondStart = System.currentTimeMillis()
                 call.respond(result)
@@ -281,18 +340,25 @@ fun Application.jeed() {
                 if (staticInitFailures.isNotEmpty()) {
                     val failedClasses = staticInitFailures.map { it.clazz }
                     logger.warn { "Execution detected failed static initializations: $failedClasses" }
+                    metrics.count("jeed_cache_poisoning_total", "Failed static initializations detected.", "caller" to caller.name)
                     if (System.getenv("SHUTDOWN_ON_CACHE_POISONING") != null) {
                         logger.error { "Terminating due to cache poisoning" }
                         drainAndExit(Watchdog.DrainReason.CACHE_POISONING)
                     }
                 }
+            } catch (e: CallerLeft) {
+                abandonedCounter.incrementAndGet()
+                record("abandoned")
+                logger.info { "REQUEST $requestId: caller left after ${System.currentTimeMillis() - requestStart}ms" }
             } catch (e: Gate.Shed) {
+                record("shed_${e.reason.name.lowercase()}")
                 logger.warn { "REQUEST $requestId: shed after ${System.currentTimeMillis() - requestStart}ms: ${e.message}" }
                 call.respondUnavailable(Unavailable("shed", e.reason.name.lowercase(), e.priority))
             } catch (e: SandboxContainmentFailure) {
                 // The sandbox could not stop the task's threads. They keep running for the life of the JVM, holding
                 // CPU and their class loader, and nothing will try again. SandboxContainmentFailure is a Throwable, not
                 // an Exception, so without this it would escape to Ktor as a 500 and the pod would keep serving.
+                record("containment_failure")
                 logger.error { "REQUEST $requestId: sandbox containment failed, terminating: ${e.message}" }
                 logger.error { e.getStackTraceAsString() }
                 call.respondText(
@@ -301,6 +367,7 @@ fun Application.jeed() {
                 )
                 terminateAfterContainmentFailure()
             } catch (e: Exception) {
+                record("failed")
                 val totalTime = System.currentTimeMillis() - requestStart
                 logger.warn { "REQUEST $requestId: failed after ${totalTime}ms" }
                 logger.warn { e.getStackTraceAsString() }

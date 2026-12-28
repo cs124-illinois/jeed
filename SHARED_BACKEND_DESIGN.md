@@ -1,8 +1,7 @@
 # Shared Jeed Backend: Request Prioritization Design
 
 Status: accepted as a design on 2026-12-27 and revised on 2026-12-28 (see The Backend and Proxy Split
-below, which overrides the sections it names). The backend side is implemented but not released;
-the proxy side has not started. Geoff wants the shared pools in a new `cs1` namespace. Cluster-side
+below, which overrides the sections it names). Both sides are implemented in Jeed 2026.12.2. Geoff wants the shared pools in a new `cs1` namespace. Cluster-side
 decisions (PriorityClasses, the `cs1` namespace, replica counts, alerts) belong to the fleet session;
 this covers the request-level design inside Jeed and its proxy.
 
@@ -49,7 +48,9 @@ up a backend with no configuration and put their own frontend in front of it by 
   Every caller of a backend must therefore send its token before that backend gets a caller list.
 - **Clear refusals.** `503` with `Retry-After` when it sheds or is draining a broken JVM.
 - **Health endpoints.** `/ready` and `/version`.
-- Still to build: dropping a queued request when its caller disconnects, and metrics.
+- **Dropping abandoned work.** A request whose caller hangs up while it waits for a slot leaves the
+  queue. A running job runs on.
+- **Metrics.** `GET /metrics`, labelled by caller, priority and outcome.
 
 The backend's only state is what is running and queued now, plus counters: in memory, gone on
 restart, none of it per user.
@@ -72,6 +73,19 @@ restart, none of it per user.
 on the `low` cap. Anything holding a token that bypasses a proxy gets no per-user limit, only its
 level's cap. The header names shared with Questioner (`X-Request-Class`, `X-User-Key`) no longer
 apply to Jeed; Geoff wants the same split relayed to Questioner.
+
+**Implemented in `js/proxy` (`limiter.ts`, `index.ts`).** The proxy is configured with `JEED_TOKEN`,
+`PRIORITY_SIGNED_IN` and `PRIORITY_SIGNED_OUT`; cs124 sets `high` and `low`, learncs.online `low` for
+both. It keys signed-in users by email and everyone else by `X-Real-IP`, answers `429` past a limit,
+passes the backend's `429` and `503` through, answers `504` after `BACKEND_TIMEOUT_MS` and `502` when
+the backend refuses its token, and retries only an unreachable or draining backend. In a test with
+the real backend and proxy, one address sending 14 one-second runs at once got 10 served and 4
+refused with `429`, while another user's run finished in 0.7 s.
+
+**Rollout order for a backend that gets a caller list:** deploy the proxies with `JEED_TOKEN` first
+(a backend without a caller list ignores it), then give the backend `JEED_CALLERS`. Still to check
+on the live cluster before relying on the per-address limits: that nginx's `X-Real-IP` reaches the
+proxy pod unchanged and can't be forged from outside.
 
 In the sections below, read `course` as `high`, `public` as `low`, and `X-Request-Class` as
 `X-Request-Priority`.

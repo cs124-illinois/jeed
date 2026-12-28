@@ -13,6 +13,38 @@ interface JeedProviderProps {
   googleToken?: string | undefined
 }
 
+// What a run that the server refused or failed throws. status is the HTTP status. For a 429 (this user is over a
+// limit) or a 503 (the server is overloaded or restarting), retryAfterSeconds says when to try again and reason says
+// why. Don't retry those automatically: show them to the user. The message is the response text, as before.
+export class JeedError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly retryAfterSeconds?: number,
+    readonly reason?: string,
+  ) {
+    super(message)
+    this.name = "JeedError"
+  }
+  // Earlier versions threw the response text itself, so keep string conversion looking the same.
+  toString() {
+    return this.message
+  }
+}
+
+const jeedError = async (response: globalThis.Response): Promise<JeedError> => {
+  const text = await response.text()
+  const retryAfter = parseInt(response.headers.get("retry-after") || "")
+  let reason: string | undefined
+  try {
+    const body = JSON.parse(text)
+    reason = typeof body.reason === "string" ? body.reason : typeof body.error === "string" ? body.error : undefined
+  } catch {
+    //
+  }
+  return new JeedError(text, response.status, isNaN(retryAfter) ? undefined : retryAfter, reason)
+}
+
 export const JeedProvider: React.FC<PropsWithChildren<JeedProviderProps>> = ({ googleToken, server, children }) => {
   const [status, setStatus] = useState<ServerStatus | undefined>(undefined)
 
@@ -41,11 +73,14 @@ export const JeedProvider: React.FC<PropsWithChildren<JeedProviderProps>> = ({ g
             setStatus(r.status)
             return r
           } else {
-            throw await response.text()
+            throw await jeedError(response)
           }
         })
         .catch((err) => {
-          setStatus(undefined)
+          // A refusal means the server is there and answering, so it doesn't count as disconnected.
+          if (!(err instanceof JeedError && (err.status === 429 || err.status === 503))) {
+            setStatus(undefined)
+          }
           throw err
         })
       return validate ? Response.check(response) : (response as Response)

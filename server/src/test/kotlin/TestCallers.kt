@@ -6,6 +6,7 @@ import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
+import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -182,6 +183,42 @@ class TestCallers : StringSpec() {
                 gate = originalGate
                 callers = originalCallers
                 runJob = originalRunJob
+            }
+        }
+        "should report metrics by caller and priority" {
+            val originalCallers = callers
+            val originalRunJob = runJob
+            val originalMetrics = metrics
+            callers = callers()
+            metrics = Metrics()
+            runJob = { error("done") }
+            try {
+                testApplication {
+                    application {
+                        jeed()
+                    }
+                    submit(HIGH_TOKEN).status shouldBe HttpStatusCode.BadRequest
+                    submit(LOW_TOKEN).status shouldBe HttpStatusCode.BadRequest
+                    submit(LOW_TOKEN).status shouldBe HttpStatusCode.BadRequest
+                    submit(null).status shouldBe HttpStatusCode.Unauthorized
+                    client.get("/metrics").also { response ->
+                        response.status shouldBe HttpStatusCode.OK
+                        response.bodyAsText().also {
+                            it shouldContain """jeed_requests_total{caller="cs124",priority="high",outcome="failed"} 1.0"""
+                            it shouldContain """jeed_requests_total{caller="learncs",priority="low",outcome="failed"} 2.0"""
+                            it shouldContain """jeed_queue_wait_seconds_count{caller="learncs",priority="low"} 2.0"""
+                            it shouldContain """jeed_queued{priority="low"} 0"""
+                            it shouldContain "jeed_unauthorized_total 1"
+                            it shouldContain "jeed_ready 1"
+                            it shouldContain "# TYPE jeed_requests_total counter"
+                            it shouldNotContain HIGH_TOKEN
+                        }
+                    }
+                }
+            } finally {
+                callers = originalCallers
+                runJob = originalRunJob
+                metrics = originalMetrics
             }
         }
         "should apply a caller's limits as defaults and caps" {

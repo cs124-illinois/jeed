@@ -2,17 +2,14 @@ import { Request, Response, ServerStatus } from "@cs124/jeed-types"
 import cors from "@koa/cors"
 import Router from "@koa/router"
 import hkdf from "@panva/hkdf"
-import retryBuilder from "fetch-retry"
 import originalFetch from "isomorphic-fetch"
 import { jwtDecrypt } from "jose"
 import Koa, { Context } from "koa"
 import koaBody from "koa-body"
-import ratelimit from "koa-ratelimit"
 import { MongoClient } from "mongodb"
 import mongodbUri from "mongodb-uri"
 import { String } from "runtypes"
-
-const fetch = retryBuilder(originalFetch)
+import { Abandoned, addressKey, Limited, Limiter, Limits } from "./limiter"
 
 const BACKEND = String.check(process.env.JEED_SERVER)
 
@@ -53,6 +50,53 @@ const logRequest = (entry: Record<string, unknown>) => {
     })
 }
 
+const integer = (name: string, fallback: number) => {
+  const value = process.env[name] ? parseInt(process.env[name] as string) : NaN
+  return isNaN(value) ? fallback : value
+}
+
+// What this proxy tells the backend about itself and its requests. The backend knows callers and priority levels, not
+// users, so deciding who gets which level happens here. Unset, nothing is sent and the backend applies its defaults.
+const BACKEND_TOKEN = process.env.JEED_TOKEN
+const PRIORITY_SIGNED_IN = process.env.PRIORITY_SIGNED_IN
+const PRIORITY_SIGNED_OUT = process.env.PRIORITY_SIGNED_OUT
+
+// How long a run may take at the backend, queueing included, and how often to try again when the backend can't be
+// reached at all or is on its way out. A backend that is merely busy is never retried.
+const BACKEND_TIMEOUT_MS = integer("BACKEND_TIMEOUT_MS", 30000)
+const BACKEND_ATTEMPTS = integer("BACKEND_ATTEMPTS", 3)
+const BACKEND_RETRY_DELAY_MS = 250
+
+// Per-user limits: signed-in users by email, everyone else by client address. USER_LIMITS=off disables them.
+const USER_LIMITS = process.env.USER_LIMITS !== "off"
+const SIGNED_IN_LIMITS: Limits = {
+  running: integer("SIGNED_IN_RUNNING", 1),
+  queued: integer("SIGNED_IN_QUEUED", 2),
+  ratePerMinute: integer("SIGNED_IN_RATE_PER_MINUTE", 30),
+  burst: integer("SIGNED_IN_BURST", 10),
+}
+// Looser, since a classroom or a campus can share one address.
+const SIGNED_OUT_LIMITS: Limits = {
+  running: integer("SIGNED_OUT_RUNNING", 2),
+  queued: integer("SIGNED_OUT_QUEUED", 8),
+  ratePerMinute: integer("SIGNED_OUT_RATE_PER_MINUTE", 60),
+  burst: integer("SIGNED_OUT_BURST", 20),
+}
+const limiter = new Limiter()
+setInterval(() => limiter.sweep(), 60_000).unref()
+
+// The header that carries the client's address. Whatever sits in front of this proxy must overwrite it, never pass
+// on what the client sent, or a client can pick a new address for every request. Koa's own ctx.request.ip takes the
+// leftmost X-Forwarded-For entry, which the client controls, so it is only the fallback.
+const CLIENT_ADDRESS_HEADER = (process.env.CLIENT_ADDRESS_HEADER || "x-real-ip").toLowerCase()
+const clientAddress = (ctx: Context): string => {
+  const header = ctx.request.headers[CLIENT_ADDRESS_HEADER]
+  const value = Array.isArray(header) ? header[0] : header
+  return value?.trim() || ctx.request.ip
+}
+
+const REFUSED = { limited: 0, backend429: 0, backend503: 0, timedOut: 0, unauthorized: 0 }
+
 // How long the status endpoint waits for the backend. Without a limit a hung backend hangs this proxy's own status.
 const STATUS_TIMEOUT_MS = process.env.STATUS_TIMEOUT_MS ? parseInt(process.env.STATUS_TIMEOUT_MS) : 2000
 const STATUS_RETRY_DELAY_MS = 1000
@@ -74,6 +118,7 @@ const STATUS = Object.assign(
   },
   audience ? { audience } : null,
   { mongoDB: collection !== undefined, logging: LOGGING },
+  { token: BACKEND_TOKEN !== undefined, userLimits: USER_LIMITS, limiter: limiter.counts, refused: REFUSED },
 )
 const fetchBackendStatus = async () => {
   const controller = new AbortController()
@@ -108,50 +153,145 @@ router.get("/", async (ctx: Context) => {
 router.get("/health", async (ctx: Context) => {
   ctx.body = { ok: true }
 })
+// A refusal to hand to the browser as it is: its status, when to try again, and a JSON body saying why.
+class Refusal extends Error {
+  constructor(
+    readonly status: number,
+    readonly retryAfterSeconds: number | undefined,
+    readonly body: unknown,
+  ) {
+    super(`refused (${status})`)
+  }
+}
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const runOnBackend = async (request: Request, priority: string | undefined, signal: AbortSignal): Promise<Response> => {
+  for (let attempt = 1; ; attempt++) {
+    let r: globalThis.Response
+    try {
+      r = await originalFetch(BACKEND, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(BACKEND_TOKEN && { Authorization: `Bearer ${BACKEND_TOKEN}` }),
+          ...(priority && { "X-Request-Priority": priority }),
+        },
+        body: JSON.stringify(request),
+        signal,
+      })
+    } catch (err) {
+      // The backend couldn't be reached, as during a rollout. Worth another try unless time is up.
+      if (signal.aborted || attempt >= BACKEND_ATTEMPTS) {
+        throw err
+      }
+      await sleep(BACKEND_RETRY_DELAY_MS)
+      continue
+    }
+    if (r.status === 200) {
+      return Response.check(await r.json())
+    }
+    const text = await r.text()
+    if (r.status === 429 || r.status === 503) {
+      let body: { error?: string } = { error: "unavailable" }
+      try {
+        body = JSON.parse(text)
+      } catch (err) {
+        //
+      }
+      // A draining backend is leaving, so another one may well take this. A busy one gets no retry: that would only
+      // add load.
+      if (r.status === 503 && body.error === "draining" && attempt < BACKEND_ATTEMPTS && !signal.aborted) {
+        await sleep(BACKEND_RETRY_DELAY_MS)
+        continue
+      }
+      const retryAfter = parseInt(r.headers.get("retry-after") || "")
+      throw new Refusal(r.status, isNaN(retryAfter) ? 1 : retryAfter, body)
+    }
+    if (r.status === 401 || r.status === 403) {
+      console.error(`The backend refused this proxy's token (${r.status}). Check JEED_TOKEN.`)
+      throw new Refusal(502, undefined, { error: "misconfigured" })
+    }
+    throw text
+  }
+}
+
 router.post("/", async (ctx: Context) => {
   const start = new Date()
   const request = Request.check(ctx.request.body)
-  let response: Response
-  try {
-    response = await fetch(BACKEND, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(request),
-    }).then(async (r) => {
-      if (r.status === 200) {
-        return Response.check(await r.json())
-      } else {
-        throw await r.text()
-      }
-    })
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  } catch (err: any) {
-    logRequest({
-      succeeded: false,
-      ...request,
-      start,
-      end: new Date(),
-      ip: ctx.request.ip,
-      err,
-      ...(String.guard(process.env.SEMESTER) && { semester: process.env.SEMESTER }),
-      ...(ctx.email && { email: ctx.email }),
-      ...(ctx.request.origin && { origin: ctx.request.origin }),
-    })
-    return ctx.throw(400, err)
-  }
-  ctx.body = response
-  logRequest({
-    succeeded: true,
-    ...response,
+  const ip = clientAddress(ctx)
+  const logged = () => ({
     start,
     end: new Date(),
-    ip: ctx.request.ip,
+    ip,
     ...(String.guard(process.env.SEMESTER) && { semester: process.env.SEMESTER }),
     ...(ctx.email && { email: ctx.email }),
     ...(ctx.request.origin && { origin: ctx.request.origin }),
   })
+
+  // Stop when the browser goes away or the backend takes too long, so abandoned work doesn't hold a place in line.
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, BACKEND_TIMEOUT_MS)
+  const onClose = () => {
+    if (!ctx.res.writableFinished) {
+      controller.abort()
+    }
+  }
+  ctx.res.on("close", onClose)
+
+  const signedIn = typeof ctx.email === "string" && ctx.email.length > 0
+  const key = signedIn ? `u:${ctx.email.trim().toLowerCase()}` : `a:${addressKey(ip)}`
+  const priority = signedIn ? PRIORITY_SIGNED_IN : PRIORITY_SIGNED_OUT
+  const run = () => runOnBackend(request, priority, controller.signal)
+
+  let response: Response
+  try {
+    response = USER_LIMITS
+      ? await limiter.run(key, signedIn ? SIGNED_IN_LIMITS : SIGNED_OUT_LIMITS, run, controller.signal)
+      : await run()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  } catch (err: any) {
+    let refusal: Refusal | undefined
+    if (err instanceof Limited) {
+      REFUSED.limited++
+      refusal = new Refusal(429, err.retryAfterSeconds, { error: "limited", reason: err.reason })
+    } else if (err instanceof Refusal) {
+      if (err.status === 429) {
+        REFUSED.backend429++
+      } else if (err.status === 503) {
+        REFUSED.backend503++
+      } else {
+        REFUSED.unauthorized++
+      }
+      refusal = err
+    } else if (timedOut) {
+      REFUSED.timedOut++
+      refusal = new Refusal(504, undefined, { error: "timeout" })
+    } else if (err instanceof Abandoned || controller.signal.aborted) {
+      // The browser left. Nobody is there to answer.
+      return
+    }
+    if (refusal !== undefined) {
+      // A refusal carries no request body in the log: under a flood that is exactly what would fill it.
+      logRequest({ succeeded: false, status: refusal.status, err: refusal.body, label: request.label, ...logged() })
+      if (refusal.retryAfterSeconds !== undefined) {
+        ctx.set("Retry-After", refusal.retryAfterSeconds.toString())
+      }
+      ctx.status = refusal.status
+      ctx.body = refusal.body
+      return
+    }
+    logRequest({ succeeded: false, ...request, err, ...logged() })
+    return ctx.throw(400, err)
+  } finally {
+    clearTimeout(timer)
+    ctx.res.off("close", onClose)
+  }
+  ctx.body = response
+  logRequest({ succeeded: true, ...response, ...logged() })
 })
 
 const ENCRYPTION_KEY =
@@ -177,7 +317,6 @@ const decryptToken = async (ctx: Koa.Context, next: Koa.Next) => {
   await next()
 }
 
-const db = new Map()
 const server = new Koa({ proxy: true })
   .use(async (ctx: Koa.Context, next: Koa.Next) => {
     // eslint-disable-next-line no-useless-catch
@@ -206,20 +345,6 @@ const server = new Koa({ proxy: true })
       },
       maxAge: 86400,
       credentials: true,
-    }),
-  )
-  .use(
-    ratelimit({
-      driver: "memory",
-      db: db,
-      duration: process.env.RATE_LIMIT_MS ? parseInt(process.env.RATE_LIMIT_MS) : 10,
-      headers: {
-        remaining: "Rate-Limit-Remaining",
-        reset: "Rate-Limit-Reset",
-        total: "Rate-Limit-Total",
-      },
-      max: 1,
-      whitelist: (ctx) => ctx.request.method === "GET",
     }),
   )
   .use(decryptToken)
