@@ -34,10 +34,14 @@ export class JeedError extends Error {
 
 const jeedError = async (response: globalThis.Response): Promise<JeedError> => {
   const text = await response.text()
-  const retryAfter = parseInt(response.headers.get("retry-after") || "")
+  // The header is only readable cross-origin when the server exposes it, so the body's copy is the fallback.
+  let retryAfter = parseInt(response.headers.get("retry-after") || "")
   let reason: string | undefined
   try {
     const body = JSON.parse(text)
+    if (isNaN(retryAfter) && typeof body.retryAfterSeconds === "number") {
+      retryAfter = body.retryAfterSeconds
+    }
     reason = typeof body.reason === "string" ? body.reason : typeof body.error === "string" ? body.error : undefined
   } catch {
     //

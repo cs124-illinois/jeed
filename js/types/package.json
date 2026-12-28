@@ -1,6 +1,6 @@
 {
   "name": "@cs124/jeed-types",
-  "version": "2026.12.2",
+  "version": "2026.12.3",
   "license": "MIT",
   "main": "dist/index.js",
   "scripts": {

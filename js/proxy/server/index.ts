@@ -281,7 +281,11 @@ router.post("/", async (ctx: Context) => {
         ctx.set("Retry-After", refusal.retryAfterSeconds.toString())
       }
       ctx.status = refusal.status
-      ctx.body = refusal.body
+      // The body repeats the wait, for a client that can't read the header.
+      ctx.body =
+        refusal.retryAfterSeconds !== undefined && typeof refusal.body === "object" && refusal.body !== null
+          ? { ...refusal.body, retryAfterSeconds: refusal.retryAfterSeconds }
+          : refusal.body
       return
     }
     logRequest({ succeeded: false, ...request, err, ...logged() })
@@ -345,6 +349,8 @@ const server = new Koa({ proxy: true })
       },
       maxAge: 86400,
       credentials: true,
+      // Retry-After isn't one of the headers a cross-origin page may read unless it is exposed.
+      exposeHeaders: ["Retry-After"],
     }),
   )
   .use(decryptToken)

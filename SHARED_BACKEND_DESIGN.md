@@ -83,9 +83,14 @@ the real backend and proxy, one address sending 14 one-second runs at once got 1
 refused with `429`, while another user's run finished in 0.7 s.
 
 **Rollout order for a backend that gets a caller list:** deploy the proxies with `JEED_TOKEN` first
-(a backend without a caller list ignores it), then give the backend `JEED_CALLERS`. Still to check
-on the live cluster before relying on the per-address limits: that nginx's `X-Real-IP` reaches the
-proxy pod unchanged and can't be forged from outside.
+(a backend without a caller list ignores it), then give the backend `JEED_CALLERS`. **Checked on the live cluster by the fleet session (2026-12-28):** requests from outside to
+cloud.learncs.online and cloud.cs124.org with a forged `X-Real-IP` and `X-Forwarded-For` reached the
+proxy pods with `X-Real-IP` overwritten by the true client address, and the forged value leftmost in
+`X-Forwarded-For`. So keying on `X-Real-IP` is sound for outside traffic. Its limits: jeed.run's API
+path was checked by reading nginx's config only; a pod inside the cluster can call a proxy's Service
+with any `X-Real-IP`, since the NetworkPolicies cover the backends and not the proxies; and users
+behind one NAT address share a key. The cluster's MongoDB is 9.0.9, and the proxy's driver 8 wrote
+its request logs to a local 9.0.9 server without error.
 
 In the sections below, read `course` as `high`, `public` as `low`, and `X-Request-Class` as
 `X-Request-Priority`.

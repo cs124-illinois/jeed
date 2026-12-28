@@ -1,6 +1,6 @@
 {
   "name": "@cs124/jeed-react",
-  "version": "2026.12.2",
+  "version": "2026.12.3",
   "license": "MIT",
   "main": "dist/index.js",
   "scripts": {
@@ -18,7 +18,7 @@
   },
   "types": "dist/index.d.ts",
   "dependencies": {
-    "@cs124/jeed-types": "2026.12.2"
+    "@cs124/jeed-types": "2026.12.3"
   },
   "peerDependencies": {
     "react": ">= 16"

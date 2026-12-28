@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026.12.3
+
+### Fixed
+
+- A browser on another origin could not read `Retry-After` from the proxy, so `JeedError`'s
+  `retryAfterSeconds` was always undefined there. The proxy now lists the header in
+  `Access-Control-Expose-Headers` and repeats the wait as `retryAfterSeconds` in the JSON body of a
+  refusal, and `@cs124/jeed-react` falls back to the body.
+
 ## 2026.12.2
 
 ### Added
