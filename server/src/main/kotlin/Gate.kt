@@ -93,7 +93,11 @@ class Gate(val settings: Settings) {
         }
         @Suppress("TooGenericExceptionCaught")
         try {
-            withTimeout(state.settings.maxWaitMS) { waiter.granted.await() }
+            if (state.settings.maxWaitMS == UNLIMITED_WAIT_MS) {
+                waiter.granted.await()
+            } else {
+                withTimeout(state.settings.maxWaitMS) { waiter.granted.await() }
+            }
         } catch (e: Throwable) {
             // Timed out, or the caller went away. Either the waiter is still queued and leaves, or a slot was
             // granted in the meantime and has to be handed on.
@@ -122,6 +126,12 @@ class Gate(val settings: Settings) {
             }
         }
         granted.forEach { it.granted.complete(Unit) }
+    }
+
+    companion object {
+        /** For a level that never sheds because its queue is too long, or because a request waited too long. */
+        const val UNLIMITED_QUEUE = Int.MAX_VALUE
+        const val UNLIMITED_WAIT_MS = Long.MAX_VALUE
     }
 
     @Synchronized

@@ -69,18 +69,21 @@ private const val DEFAULT_LOW_MAX_WAIT_MS = 3_000L
 const val HIGH_PRIORITY = "high"
 const val LOW_PRIORITY = "low"
 
-/** One priority level in `gate.levels`. A [maxSlots] of zero means every slot. */
-data class LevelConfig(val name: String = "", val maxSlots: Int = 0, val maxQueued: Int = 0, val maxWaitMS: Long = 0)
+/**
+ * One priority level in `gate.levels`. A [maxSlots] of zero means every slot. A level with no [maxQueued] or
+ * no [maxWaitMS] never sheds for that reason, which suits work that must not be turned away, such as an exam.
+ */
+data class LevelConfig(val name: String = "", val maxSlots: Int = 0, val maxQueued: Int? = null, val maxWaitMS: Long? = null)
 
 // The server knows priority levels, not who deserves them: that is up to whatever calls it. By default there
 // are two, high and low, and low may hold at most half the slots, which keeps the rest free for high.
 // `levels`, highest first, replaces them with any others.
+//
+// A server with neither callers nor `levels` configured runs a request that names no priority at the highest
+// level, so a bare server works with nothing sent. Once either is configured, every request must name one.
 object GateConfig : ConfigSpec("gate") {
     val slots by optional(defaultSlots)
 
-    // The priority of requests on a server with no callers configured. Once any caller is, every request
-    // needs a token and gets its priority from that.
-    val defaultPriority by optional(HIGH_PRIORITY)
     val highMaxQueued by optional(DEFAULT_HIGH_MAX_QUEUED)
     val highMaxWaitMS by optional(DEFAULT_HIGH_MAX_WAIT_MS)
     val lowMaxSlots by optional(0)
@@ -98,8 +101,8 @@ fun Config.gateLevels(): List<Gate.Level> {
             Gate.Level(
                 level.name,
                 maxSlots = level.maxSlots.takeIf { it > 0 }?.coerceAtMost(slots) ?: slots,
-                maxQueued = level.maxQueued,
-                maxWaitMS = level.maxWaitMS,
+                maxQueued = level.maxQueued ?: Gate.UNLIMITED_QUEUE,
+                maxWaitMS = level.maxWaitMS ?: Gate.UNLIMITED_WAIT_MS,
             )
         }
     }

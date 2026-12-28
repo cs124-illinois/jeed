@@ -26,7 +26,7 @@ private const val LIMITED_TOKEN = "limited-token-0123456789"
 
 private val levels = listOf(HIGH_PRIORITY, LOW_PRIORITY)
 
-private fun anonymous(priority: String = LOW_PRIORITY) = Caller(Callers.ANONYMOUS, priority, priority)
+private fun anonymous(defaultPriority: String? = HIGH_PRIORITY) = Caller(Callers.ANONYMOUS, HIGH_PRIORITY, defaultPriority)
 
 private fun callers(anonymousPriority: String = LOW_PRIORITY) = Callers(
     listOf(
@@ -36,7 +36,6 @@ private fun callers(anonymousPriority: String = LOW_PRIORITY) = Callers(
             "limited",
             LIMITED_TOKEN,
             maxPriority = HIGH_PRIORITY,
-            defaultPriority = LOW_PRIORITY,
             limits = CallerLimits(timeout = 50, maxExtraThreads = 0),
         ),
     ),
@@ -46,7 +45,7 @@ private fun callers(anonymousPriority: String = LOW_PRIORITY) = Callers(
 
 private suspend fun ApplicationTestBuilder.submit(
     token: String? = null,
-    priority: String? = null,
+    priority: String? = if (token == LOW_TOKEN) LOW_PRIORITY else HIGH_PRIORITY,
     body: String = """{"label": "test", "snippet": "int i = 0;", "tasks": [ "compile", "execute" ]}""",
 ): HttpResponse = client.post("/") {
     header("content-type", "application/json")
@@ -81,31 +80,43 @@ class TestCallers : StringSpec() {
             callers.resolve("Bearer $HIGH_TOKEN")?.name shouldBe Callers.ANONYMOUS
             callers.priorityFor(callers.anonymous, null) shouldBe HIGH_PRIORITY
             callers.priorityFor(callers.anonymous, "low") shouldBe LOW_PRIORITY
+            callers.priorityFor(callers.anonymous, "high") shouldBe HIGH_PRIORITY
             callers.refusedCount shouldBe 0
+
+            // With the levels configured but no callers, the server is still open, but a request must name a level.
+            Callers(listOf(), levels, anonymous(null)).also {
+                shouldThrow<PriorityRefused> { it.priorityFor(it.anonymous, null) }.status shouldBe 400
+                it.priorityFor(it.anonymous, "high") shouldBe HIGH_PRIORITY
+            }
+            shouldThrow<PriorityRefused> { callers.priorityFor(callers.anonymous, "quiz") }.status shouldBe 400
         }
-        "should clamp the requested level to the caller's maximum" {
+        "should run a request at the priority it asks for, and refuse one it may not have" {
             val callers = callers()
             val high = callers.resolve("Bearer $HIGH_TOKEN")!!
-            callers.priorityFor(high, null) shouldBe HIGH_PRIORITY
             callers.priorityFor(high, "high") shouldBe HIGH_PRIORITY
             callers.priorityFor(high, " Low ") shouldBe LOW_PRIORITY
-            callers.priorityFor(high, "quiz") shouldBe LOW_PRIORITY
 
             val low = callers.resolve("Bearer $LOW_TOKEN")!!
-            callers.priorityFor(low, null) shouldBe LOW_PRIORITY
-            callers.priorityFor(low, "high") shouldBe LOW_PRIORITY
-
-            val limited = callers.resolve("Bearer $LIMITED_TOKEN")!!
-            callers.priorityFor(limited, null) shouldBe LOW_PRIORITY
-            callers.priorityFor(limited, "high") shouldBe HIGH_PRIORITY
+            callers.priorityFor(low, "low") shouldBe LOW_PRIORITY
+            shouldThrow<PriorityRefused> { callers.priorityFor(low, "high") }.also {
+                it.status shouldBe 403
+                it.message!! shouldContain "above this caller's maximum (low)"
+            }
+            for (missing in listOf(null, "", "  ")) {
+                shouldThrow<PriorityRefused> { callers.priorityFor(high, missing) }.also {
+                    it.status shouldBe 400
+                    it.message!! shouldContain "X-Request-Priority is required"
+                }
+            }
+            shouldThrow<PriorityRefused> { callers.priorityFor(high, "quiz") }.also {
+                it.status shouldBe 400
+                it.message!! shouldContain "not one of: high, low"
+            }
         }
         "should reject a bad caller list" {
             fun build(vararg configs: CallerConfig) = Callers(configs.toList(), levels, anonymous())
             shouldThrow<IllegalArgumentException> { build(CallerConfig("a", "short", HIGH_PRIORITY)) }
             shouldThrow<IllegalArgumentException> { build(CallerConfig("a", HIGH_TOKEN, "quiz")) }
-            shouldThrow<IllegalArgumentException> {
-                build(CallerConfig("a", HIGH_TOKEN, maxPriority = LOW_PRIORITY, defaultPriority = HIGH_PRIORITY))
-            }
             shouldThrow<IllegalArgumentException> {
                 build(CallerConfig("a", HIGH_TOKEN, HIGH_PRIORITY), CallerConfig("a", LOW_TOKEN, HIGH_PRIORITY))
             }
@@ -119,7 +130,7 @@ class TestCallers : StringSpec() {
             file.writeText("""[{"name": "learncs", "token": "$LOW_TOKEN", "maxPriority": "low"}]""")
             val environment = mapOf(
                 "JEED_CALLERS" to
-                    """[{"name": "cs124", "token": "$HIGH_TOKEN", "maxPriority": "high", "defaultPriority": "low",
+                    """[{"name": "cs124", "token": "$HIGH_TOKEN", "maxPriority": "high",
                         "limits": {"timeout": 200, "maxExtraThreads": 4}}]""",
                 "JEED_CALLERS_FILE" to file.path,
             )
@@ -128,7 +139,10 @@ class TestCallers : StringSpec() {
             configs.first().limits shouldBe CallerLimits(timeout = 200, maxExtraThreads = 4)
             configs.toString() shouldNotContain HIGH_TOKEN
             Callers.configured { null } shouldBe listOf()
-            Callers(configs, levels, anonymous()).resolve("Bearer $HIGH_TOKEN")?.defaultPriority shouldBe LOW_PRIORITY
+            Callers(configs, levels, anonymous()).resolve("Bearer $HIGH_TOKEN")?.also {
+                it.maxPriority shouldBe HIGH_PRIORITY
+                it.defaultPriority shouldBe null
+            }
         }
         "should run a request in its caller's level" {
             val originalGate = gate
@@ -156,20 +170,34 @@ class TestCallers : StringSpec() {
                     }
                     val running = launch { submit(HIGH_TOKEN).status shouldBe HttpStatusCode.BadRequest }
                     started.await()
-                    suspend fun shedAsLow(token: String?, priority: String? = null) = submit(token, priority).also { response ->
+                    suspend fun shedAsLow(token: String?) = submit(token, "low").also { response ->
                         response.status shouldBe HttpStatusCode.ServiceUnavailable
                         response.bodyAsText() shouldContain "\"priority\":\"low\""
                     }
                     shedAsLow(LOW_TOKEN)
-                    shedAsLow(LOW_TOKEN, "high")
+                    shedAsLow(HIGH_TOKEN)
+                    shedAsLow(LIMITED_TOKEN)
                     for (token in listOf(null, "unknown-token-0123456789")) {
                         submit(token, "high").also { response ->
                             response.status shouldBe HttpStatusCode.Unauthorized
                             response.headers["WWW-Authenticate"] shouldBe "Bearer"
                         }
                     }
-                    shedAsLow(HIGH_TOKEN, "low")
-                    shedAsLow(LIMITED_TOKEN)
+                    // Nothing is guessed: no priority and an unknown one are bad requests, and one above the
+                    // caller's maximum is forbidden. None of them reaches the gate.
+                    submit(HIGH_TOKEN, priority = null).also { response ->
+                        response.status shouldBe HttpStatusCode.BadRequest
+                        response.bodyAsText() shouldContain "X-Request-Priority is required"
+                    }
+                    submit(HIGH_TOKEN, "quiz").also { response ->
+                        response.status shouldBe HttpStatusCode.BadRequest
+                        response.bodyAsText() shouldContain "not one of"
+                    }
+                    submit(LOW_TOKEN, "high").also { response ->
+                        response.status shouldBe HttpStatusCode.Forbidden
+                        response.bodyAsText() shouldContain "above this caller's maximum"
+                    }
+                    gate.snapshot().levels.sumOf { it.queued } shouldBe 0
 
                     val waiting = launch { submit(HIGH_TOKEN).status shouldBe HttpStatusCode.BadRequest }
                     while (gate.snapshot().levels.first().queued == 0) {

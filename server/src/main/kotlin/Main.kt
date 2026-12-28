@@ -83,8 +83,11 @@ val currentStatus = Status()
 
 internal var gate = Gate(Gate.Settings(configuration[GateConfig.slots], configuration.gateLevels()))
 
-internal var callers = configuration[GateConfig.defaultPriority].let { openPriority ->
-    Callers(Callers.configured(), gate.settings.levels.map { it.name }, Caller(Callers.ANONYMOUS, openPriority, openPriority))
+// On a server with nothing configured, a request that names no priority runs at the highest level. Configuring
+// the levels, like configuring callers, means every request has to name one.
+internal var callers = gate.settings.levels.map { it.name }.let { levels ->
+    val openDefault = levels.first().takeIf { configuration[GateConfig.levels].isEmpty() }
+    Callers(Callers.configured(), levels, Caller(Callers.ANONYMOUS, levels.first(), openDefault))
 }
 
 // Admitted jobs run here, not on Netty's call threads, where a long compile would stall every other
@@ -106,8 +109,9 @@ internal var watchdog = Watchdog(
     ),
 )
 
-const val REQUEST_PRIORITY_HEADER = "X-Request-Priority"
+const val REQUEST_PRIORITY_HEADER = Callers.PRIORITY_HEADER
 private const val RETRY_AFTER_SECONDS = 1
+private const val REFUSED_HELP = "Requests refused before reaching the gate, by caller and reason."
 
 /** The body of a `503`: `shed` when the gate turned the request away, `draining` when the server is on its way out. */
 @Serializable
@@ -265,12 +269,30 @@ fun Application.jeed() {
             val requestStart = System.currentTimeMillis()
             logger.info { "REQUEST $requestId: started" }
 
+            // Checked in this order, the same as Questioner: draining, token, priority, then the request itself.
+            // After a containment failure or cache poisoning this JVM is broken. Finish what is running, but
+            // send new work elsewhere.
+            watchdog.draining?.takeIf { it.refusesNewWork }?.also { reason ->
+                logger.warn { "REQUEST $requestId: refused while draining (${reason.name})" }
+                metrics.count("jeed_refused_total", REFUSED_HELP, "caller" to "unknown", "reason" to "draining")
+                call.respondUnavailable(Unavailable("draining", reason.name.lowercase()))
+                return@post
+            }
             val caller = callers.resolve(call.request.headers[HttpHeaders.Authorization])
             if (caller == null) {
                 call.response.headers.append(HttpHeaders.WWWAuthenticate, "Bearer")
                 call.respondText("A valid bearer token is required", status = HttpStatusCode.Unauthorized)
                 return@post
             }
+            val priority = try {
+                callers.priorityFor(caller, call.request.headers[REQUEST_PRIORITY_HEADER])
+            } catch (e: PriorityRefused) {
+                logger.warn { "REQUEST $requestId: refused (${caller.name}): ${e.message}" }
+                metrics.count("jeed_refused_total", REFUSED_HELP, "caller" to caller.name, "reason" to "priority_${e.status}")
+                call.respondText(e.message ?: "priority refused", status = HttpStatusCode.fromValue(e.status))
+                return@post
+            }
+
             val parseStart = System.currentTimeMillis()
             val job = try {
                 call.receive<Request>().check(caller.limits)
@@ -281,16 +303,6 @@ fun Application.jeed() {
                 return@post
             }
             val parseTime = System.currentTimeMillis() - parseStart
-
-            // After a containment failure or cache poisoning this JVM is broken. Finish what is running, but
-            // send new work elsewhere.
-            watchdog.draining?.takeIf { it.refusesNewWork }?.also { reason ->
-                logger.warn { "REQUEST $requestId: refused while draining (${reason.name})" }
-                metrics.request(caller.name, callers.priorityFor(caller, call.request.headers[REQUEST_PRIORITY_HEADER]), "draining")
-                call.respondUnavailable(Unavailable("draining", reason.name.lowercase()))
-                return@post
-            }
-            val priority = callers.priorityFor(caller, call.request.headers[REQUEST_PRIORITY_HEADER])
 
             var waitTime: Long? = null
             var slotStart: Long? = null
@@ -394,7 +406,8 @@ fun main(@Suppress("unused") unused: Array<String>) {
         if (callers.required) {
             "Callers: ${callers.names.joinToString()}; requests need a token"
         } else {
-            "No callers configured; every request runs as ${callers.anonymous.maxPriority}"
+            "No callers configured; a request that names no priority " +
+                (callers.anonymous.defaultPriority?.let { "runs as $it" } ?: "is refused")
         }
     }
 

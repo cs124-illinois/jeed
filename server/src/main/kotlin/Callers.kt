@@ -25,21 +25,31 @@ data class CallerLimits(
     val memoryAllocationLimit: Long? = null,
 )
 
-/** Who sent a request. Never holds the token. */
-data class Caller(val name: String, val maxPriority: String, val defaultPriority: String, val limits: CallerLimits = CallerLimits())
+/**
+ * Who sent a request. Never holds the token. A configured caller has no [defaultPriority]: each of its requests
+ * must say what priority it wants. Only the anonymous caller of an open server has one.
+ */
+data class Caller(
+    val name: String,
+    val maxPriority: String,
+    val defaultPriority: String? = null,
+    val limits: CallerLimits = CallerLimits(),
+)
 
-/** One entry of the caller list, as configured. [defaultPriority] is [maxPriority] unless set. */
+/** One entry of the caller list, as configured. */
 @Serializable
 data class CallerConfig(
     val name: String,
     val token: String,
     val maxPriority: String,
-    val defaultPriority: String? = null,
     val limits: CallerLimits = CallerLimits(),
 ) {
     // The token must not reach a log.
-    override fun toString() = "CallerConfig(name=$name, maxPriority=$maxPriority, defaultPriority=$defaultPriority, limits=$limits)"
+    override fun toString() = "CallerConfig(name=$name, maxPriority=$maxPriority, limits=$limits)"
 }
+
+/** A request whose priority the server won't accept, and the HTTP status that says so. */
+class PriorityRefused(val status: Int, message: String) : Exception(message)
 
 /**
  * Maps a request's bearer token to its [Caller]. Once any caller is configured, a request without a token, or
@@ -67,7 +77,7 @@ class Callers(configs: List<CallerConfig>, private val levels: List<String>, val
         fun rank(name: String, what: String) = levels.indexOf(name).also {
             require(it != -1) { "$what: $name is not a level (${levels.joinToString()})" }
         }
-        require(rank(anonymous.defaultPriority, "anonymous") >= rank(anonymous.maxPriority, "anonymous")) {
+        require(rank(anonymous.defaultPriority ?: anonymous.maxPriority, "anonymous") >= rank(anonymous.maxPriority, "anonymous")) {
             "anonymous: defaultPriority can't be above maxPriority"
         }
         require(configs.map { it.name }.distinct().size == configs.size) { "caller names must be unique" }
@@ -77,11 +87,8 @@ class Callers(configs: List<CallerConfig>, private val levels: List<String>, val
             require(config.token.length >= MIN_TOKEN_LENGTH) {
                 "caller ${config.name}: token must be at least $MIN_TOKEN_LENGTH characters"
             }
-            val defaultPriority = config.defaultPriority ?: config.maxPriority
-            require(rank(defaultPriority, config.name) >= rank(config.maxPriority, config.name)) {
-                "caller ${config.name}: defaultPriority can't be above maxPriority"
-            }
-            hash(config.token) to Caller(config.name, config.maxPriority, defaultPriority, config.limits)
+            rank(config.maxPriority, config.name)
+            hash(config.token) to Caller(config.name, config.maxPriority, limits = config.limits)
         }
     }
 
@@ -104,23 +111,37 @@ class Callers(configs: List<CallerConfig>, private val levels: List<String>, val
     }
 
     /**
-     * The level a request from [caller] runs as: what it asked for, but never above the caller's maximum.
-     * Without a request it is the caller's default, and an unknown name gets the lowest level.
+     * The level a request from [caller] runs as, which is the one it asked for. Nothing is guessed: a request
+     * that names no level, when its caller has no default, or names one that doesn't exist, is a bad request,
+     * and one that asks above its caller's maximum is forbidden. A caller that is set up wrong then finds out
+     * at once, where quietly running it at some other level would hide the mistake.
      */
+    @Throws(PriorityRefused::class)
     fun priorityFor(caller: Caller, requested: String?): String {
         if (requested.isNullOrBlank()) {
-            return caller.defaultPriority
+            return caller.defaultPriority ?: throw PriorityRefused(
+                BAD_REQUEST,
+                "$PRIORITY_HEADER is required (one of: ${levels.joinToString()})",
+            )
         }
         val index = levels.indexOfFirst { it.equals(requested.trim(), ignoreCase = true) }
-        return when {
-            index == -1 -> levels.last()
-            index < levels.indexOf(caller.maxPriority) -> caller.maxPriority
-            else -> levels[index]
+        if (index == -1) {
+            throw PriorityRefused(BAD_REQUEST, "$PRIORITY_HEADER ${requested.trim()} is not one of: ${levels.joinToString()}")
         }
+        if (index < levels.indexOf(caller.maxPriority)) {
+            throw PriorityRefused(
+                FORBIDDEN,
+                "$PRIORITY_HEADER ${levels[index]} is above this caller's maximum (${caller.maxPriority})",
+            )
+        }
+        return levels[index]
     }
 
     companion object {
         const val ANONYMOUS = "anonymous"
+        const val PRIORITY_HEADER = "X-Request-Priority"
+        private const val BAD_REQUEST = 400
+        private const val FORBIDDEN = 403
         const val MIN_TOKEN_LENGTH = 16
         private const val BEARER = "Bearer "
         private const val REFUSED_LOG_EVERY = 1000L

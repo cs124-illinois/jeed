@@ -5,11 +5,11 @@
     "": {},
     "demo": {
       "name": "demo",
-      "version": "2026.12.3",
+      "version": "2026.12.4",
       "dependencies": {
-        "@cs124/jeed-output": "2026.12.3",
-        "@cs124/jeed-react": "2026.12.3",
-        "@cs124/jeed-types": "2026.12.3",
+        "@cs124/jeed-output": "2026.12.4",
+        "@cs124/jeed-react": "2026.12.4",
+        "@cs124/jeed-types": "2026.12.4",
         "next": "15.5.6",
         "react": "19.3.1",
         "react-ace": "15.0.0",
@@ -34,7 +34,7 @@
     },
     "jquery": {
       "name": "@cs125/jeed-jquery",
-      "version": "2026.12.3",
+      "version": "2026.12.4",
       "devDependencies": {
         "babel-cli": "6.26.0",
         "babel-core": "6.26.3",
@@ -49,9 +49,9 @@
     },
     "output": {
       "name": "@cs124/jeed-output",
-      "version": "2026.12.3",
+      "version": "2026.12.4",
       "dependencies": {
-        "@cs124/jeed-types": "2026.12.3",
+        "@cs124/jeed-types": "2026.12.4",
       },
       "devDependencies": {
         "@eslint/js": "10.0.1",
@@ -70,9 +70,9 @@
     },
     "proxy": {
       "name": "proxy",
-      "version": "2026.12.3",
+      "version": "2026.12.4",
       "dependencies": {
-        "@cs124/jeed-types": "2026.12.3",
+        "@cs124/jeed-types": "2026.12.4",
         "@koa/cors": "5.0.0",
         "@koa/router": "16.0.0",
         "@panva/hkdf": "1.2.1",
@@ -108,9 +108,9 @@
     },
     "react": {
       "name": "@cs124/jeed-react",
-      "version": "2026.12.3",
+      "version": "2026.12.4",
       "dependencies": {
-        "@cs124/jeed-types": "2026.12.3",
+        "@cs124/jeed-types": "2026.12.4",
       },
       "devDependencies": {
         "@eslint/js": "10.0.1",
@@ -134,7 +134,7 @@
     },
     "types": {
       "name": "@cs124/jeed-types",
-      "version": "2026.12.3",
+      "version": "2026.12.4",
       "devDependencies": {
         "@eslint/js": "10.0.1",
         "@types/deep-diff": "1.0.5",

@@ -60,6 +60,12 @@ const integer = (name: string, fallback: number) => {
 const BACKEND_TOKEN = process.env.JEED_TOKEN
 const PRIORITY_SIGNED_IN = process.env.PRIORITY_SIGNED_IN
 const PRIORITY_SIGNED_OUT = process.env.PRIORITY_SIGNED_OUT
+// A backend that knows this proxy by its token refuses any request that doesn't name a priority, so a proxy set up
+// with a token and no priorities could never run anything. Better to say so at startup.
+if (BACKEND_TOKEN && !(PRIORITY_SIGNED_IN && PRIORITY_SIGNED_OUT)) {
+  console.error("JEED_TOKEN is set, so PRIORITY_SIGNED_IN and PRIORITY_SIGNED_OUT must be set too")
+  process.exit(1)
+}
 
 // How long a run may take at the backend, queueing included, and how often to try again when the backend can't be
 // reached at all or is on its way out. A backend that is merely busy is never retried.
@@ -208,7 +214,9 @@ const runOnBackend = async (request: Request, priority: string | undefined, sign
       throw new Refusal(r.status, isNaN(retryAfter) ? 1 : retryAfter, body)
     }
     if (r.status === 401 || r.status === 403) {
-      console.error(`The backend refused this proxy's token (${r.status}). Check JEED_TOKEN.`)
+      // 401: the backend doesn't know this proxy's token. 403: the priority asked for is above what the token allows.
+      // Either way this proxy is set up wrong, which is nothing the browser can fix.
+      console.error(`The backend refused this proxy (${r.status}): ${text}. Check JEED_TOKEN and PRIORITY_*.`)
       throw new Refusal(502, undefined, { error: "misconfigured" })
     }
     throw text

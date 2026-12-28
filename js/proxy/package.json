@@ -1,7 +1,7 @@
 {
   "private": true,
   "name": "proxy",
-  "version": "2026.12.3",
+  "version": "2026.12.4",
   "scripts": {
     "build": "rimraf bundled && node esbuild/server.mjs",
     "check": "bun run depcheck && bun run prettier && bun run eslint && bun run tsc && bun run test && bun run build",
@@ -18,7 +18,7 @@
     "tsc": "tsc --noEmit"
   },
   "dependencies": {
-    "@cs124/jeed-types": "2026.12.3",
+    "@cs124/jeed-types": "2026.12.4",
     "@koa/cors": "5.0.0",
     "@koa/router": "16.0.0",
     "@panva/hkdf": "1.2.1",

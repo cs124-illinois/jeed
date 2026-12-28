@@ -41,16 +41,24 @@ up a backend with no configuration and put their own frontend in front of it by 
   per-level settings and stay a short configured list, not an open-ended number. `gate.levels` in
   `config.yaml` replaces the default two.
 - **A token per caller.** A caller is a proxy or frontend, never a person. The token sets how high a
-  level that caller may ask for (`maxPriority`), its default (`defaultPriority`) and its execution
+  level that caller may ask for (`maxPriority`) and its execution
   limits. Once any caller is configured, a request with no token or an unknown one gets `401`, so a
   misconfigured caller fails loudly; this replaces "no token means `public`" in section 2. A backend
-  with no callers configured is open and runs everything as `GATE_DEFAULTPRIORITY` (default `high`).
+  with no callers configured is open.
   Every caller of a backend must therefore send its token before that backend gets a caller list.
 - **Clear refusals.** `503` with `Retry-After` when it sheds or is draining a broken JVM.
 - **Health endpoints.** `/ready` and `/version`.
 - **Dropping abandoned work.** A request whose caller hangs up while it waits for a slot leaves the
   queue. A running job runs on.
 - **Metrics.** `GET /metrics`, labelled by caller, priority and outcome.
+
+**Nothing is guessed (Geoff, 2026-12-28).** Once callers or `gate.levels` are configured, a request
+must name its priority: none is a `400`, an unknown name is a `400` that lists the valid ones, and one
+above the caller's `maxPriority` is a `403`. `GATE_DEFAULTPRIORITY` and a caller's `defaultPriority`
+are gone. A backend with nothing configured still runs a request that names no priority, at the
+highest level, so it works out of the box. A request is checked in the order draining (`503`), token
+(`401`), priority, then the request itself. Questioner 2026.12.5 follows the same rules. The one
+difference is by design: a Jeed caller entry has execution `limits` and Questioner's doesn't.
 
 The backend's only state is what is running and queued now, plus counters: in memory, gone on
 restart, none of it per user.
@@ -187,7 +195,7 @@ file `JEED_CALLERS_FILE` names, kept out of the main configuration because that 
 Only token hashes are kept. **Geoff's decision (2026-12-28), which replaces "no token means `public`"
 above: once any caller is configured, a request with no token or an unknown one gets `401`,** so a
 misconfigured caller fails loudly instead of quietly running as `public`. A server with no callers
-configured stays open and runs everything as `GATE_DEFAULTPRIORITY` (default `high`), which keeps
+configured stays open and runs a request that names no priority at the highest level, which keeps
 today's per-site backends unchanged. The rollout order follows from that: every caller of a backend
 must send its token before that backend gets a caller list. Health probes need no token. Per-caller `limits` (section 3) are implemented too: they lower
 the server's `LIMITS_*` values for that caller, as default and cap.

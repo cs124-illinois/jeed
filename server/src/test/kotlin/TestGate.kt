@@ -95,8 +95,6 @@ gate:
   slots: 8
   levels:
     - name: quiz
-      maxQueued: 100
-      maxWaitMS: 20000
     - name: course
       maxSlots: 6
       maxQueued: 64
@@ -108,7 +106,7 @@ gate:
                 """.trim(),
             )
             config.gateLevels() shouldContainExactly listOf(
-                Gate.Level("quiz", 8, 100, 20_000),
+                Gate.Level("quiz", 8, Gate.UNLIMITED_QUEUE, Gate.UNLIMITED_WAIT_MS),
                 Gate.Level("course", 6, 64, 10_000),
                 Gate.Level("public", 2, 16, 3_000),
             )
@@ -165,6 +163,19 @@ gate:
             val holders = listOf("a", "b", "c", "d").map { hold(gate, HIGH_PRIORITY, it, order) }
             holders.forEach { it.finish() }
             order shouldContainExactly listOf("a", "b", "c", "d")
+        }
+        "should never shed at a level with no limits" {
+            val gate = Gate(
+                Gate.Settings(1, listOf(Gate.Level("exam", 1, Gate.UNLIMITED_QUEUE, Gate.UNLIMITED_WAIT_MS))),
+            )
+            val holders = (1..50).map { hold(gate, "exam") }
+            gate.of("exam").also {
+                it.running shouldBe 1
+                it.queued shouldBe 49
+                it.shed shouldBe 0
+            }
+            holders.forEach { it.finish() }
+            gate.of("exam").admitted shouldBe 50
         }
         "should shed when the queue is full" {
             val gate = gate(slots = 1, lowSlots = 1, lowQueued = 2)

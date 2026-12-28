@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026.12.4
+
+### Changed
+
+- The server no longer guesses a request's priority. Once callers or `gate.levels` are configured, a
+  request with no `X-Request-Priority` gets `400`. An unknown level name always gets `400`, and the
+  body lists the valid names. A request above its caller's `maxPriority` gets `403`. It used to run
+  such requests at a default, at the lowest level, and at the caller's maximum. A server with neither
+  callers nor levels configured still runs a request that names no priority, at the highest level.
+- The server checks a request in this order, the same as Questioner: draining (`503`), token (`401`),
+  priority (`400` or `403`), then the request itself.
+- A level in `gate.levels` with no `maxQueued` or no `maxWaitMS` never sheds for that reason.
+- The proxy refuses to start with `JEED_TOKEN` set unless `PRIORITY_SIGNED_IN` and
+  `PRIORITY_SIGNED_OUT` are set too. A backend refusal of its priority becomes a `502`, like a refused
+  token.
+- `/metrics` counts requests refused before the gate as `jeed_refused_total`, by caller and reason.
+
+### Removed
+
+- `GATE_DEFAULTPRIORITY`, and `defaultPriority` in a caller entry. A caller entry is now
+  `{"name", "token", "maxPriority", "limits"}`.
+
 ## 2026.12.3
 
 ### Fixed
