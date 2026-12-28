@@ -51,9 +51,29 @@ object Limits : ConfigSpec() {
     }
 }
 
+// The sandbox pool's size, which is also how many jobs the watchdog treats as filling the pod.
+@Suppress("TooGenericExceptionCaught")
+private val defaultSlots = Runtime.getRuntime().availableProcessors().let { processors ->
+    try {
+        minOf(processors, System.getenv("JEED_MAX_THREAD_POOL_SIZE").toInt())
+    } catch (_: Exception) {
+        processors
+    }
+}
+
+object WatchdogConfig : ConfigSpec("watchdog") {
+    val slots by optional(defaultSlots)
+    val allSlotsMS by optional(Watchdog.DEFAULT_ALL_SLOTS_MS)
+    val anyJobMS by optional(Watchdog.DEFAULT_ANY_JOB_MS)
+    val stallMS by optional(Watchdog.DEFAULT_STALL_MS)
+    val drainMinMS by optional(Watchdog.DEFAULT_DRAIN_MIN_MS)
+    val drainMaxMS by optional(Watchdog.DEFAULT_DRAIN_MAX_MS)
+}
+
 val configuration = Config {
     addSpec(TopLevel)
     addSpec(Limits)
+    addSpec(WatchdogConfig)
 }.let {
     if (File("config.yaml").exists() && File("config.yaml").length() > 0) {
         it.from.yaml.file("config.yaml")

@@ -67,9 +67,24 @@ private val startTime = Instant.now()
 
 val currentStatus = Status()
 
+internal var watchdog = Watchdog(
+    Watchdog.Settings(
+        slots = configuration[WatchdogConfig.slots],
+        allSlotsMS = configuration[WatchdogConfig.allSlotsMS],
+        anyJobMS = configuration[WatchdogConfig.anyJobMS],
+        stallMS = configuration[WatchdogConfig.stallMS],
+        drainMinMS = configuration[WatchdogConfig.drainMinMS],
+        drainMaxMS = configuration[WatchdogConfig.drainMaxMS],
+    ),
+)
+
+private fun drainAndExit(reason: Watchdog.DrainReason) {
+    watchdog.startDrain(reason) { exitProcess(-1) }
+}
+
 // Seams for tests: how a checked request runs, and how the server stops after a containment failure.
 internal var runJob: suspend (Request) -> Response = { it.run() }
-internal var terminateAfterContainmentFailure: () -> Unit = { exitProcess(-1) }
+internal var terminateAfterContainmentFailure: () -> Unit = { drainAndExit(Watchdog.DrainReason.CONTAINMENT_FAILURE) }
 
 private fun getMemoryInfo(): String {
     val runtime = Runtime.getRuntime()
@@ -114,7 +129,8 @@ private fun logDetailedStatus(reason: String) {
 
 private fun setupSignalHandlers() {
     // Signal.handle replaces the JVM's own handler, which is what starts an orderly exit. Keep the
-    // previous handlers and call them after logging, so SIGTERM from Kubernetes still stops the server.
+    // previous handlers and call them after logging, so the server still stops. SIGTERM, which is how
+    // Kubernetes stops a pod, drains first; SIGINT stops at once.
     val previousHandlers = mutableMapOf<String, SignalHandler>()
     val handler: (Signal) -> Unit = { signal ->
         logger.error { "SIGNAL RECEIVED: ${signal.name} (${signal.number})" }
@@ -127,7 +143,12 @@ private fun setupSignalHandlers() {
                 logger.error { "  ${thread.name} (${thread.state}): ${stackTrace.firstOrNull()}" }
             }
         }
-        previousHandlers[signal.name]?.takeIf { it != SignalHandler.SIG_IGN }?.handle(signal)
+        val exit = { previousHandlers[signal.name]?.takeIf { it != SignalHandler.SIG_IGN }?.handle(signal) }
+        if (signal.name == "TERM") {
+            watchdog.startDrain(Watchdog.DrainReason.SIGTERM) { exit() }
+        } else {
+            exit()
+        }
     }
 
     try {
@@ -169,6 +190,11 @@ fun Application.jeed() {
         get("/version") {
             call.respond(VERSION)
         }
+        // Readiness, separate from /version, which stays the liveness check. See Watchdog.
+        get("/ready") {
+            val readiness = watchdog.readiness()
+            call.respond(if (readiness.ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable, readiness)
+        }
         post("/") {
             val requestId = requestCounter.incrementAndGet()
             val requestStart = System.currentTimeMillis()
@@ -187,7 +213,7 @@ fun Application.jeed() {
 
             try {
                 val runStart = System.currentTimeMillis()
-                val result = runJob(job)
+                val result = watchdog.track { runJob(job) }
                 val runTime = System.currentTimeMillis() - runStart
                 currentStatus.lastRequest = Instant.now()
 
@@ -207,7 +233,7 @@ fun Application.jeed() {
                     logger.warn { "Execution detected failed static initializations: $failedClasses" }
                     if (System.getenv("SHUTDOWN_ON_CACHE_POISONING") != null) {
                         logger.error { "Terminating due to cache poisoning" }
-                        exitProcess(-1)
+                        drainAndExit(Watchdog.DrainReason.CACHE_POISONING)
                     }
                 }
             } catch (e: SandboxContainmentFailure) {
@@ -247,6 +273,7 @@ fun main(@Suppress("unused") unused: Array<String>) {
 
     setupSignalHandlers()
     setupShutdownHook()
+    watchdog.start { exitProcess(-1) }
 
     Agent.activate(countLines = false, redirectFiles = false)
     StaticFailureDetection.recordingFailedClasses = true

@@ -163,19 +163,24 @@ Mitigations, in order of value:
 1. **Drain instead of exit:** on detection, fail readiness and stop admitting work. Let in-flight jobs
    finish (they are bounded by the execution timeout), then exit. This is a small change in `Main.kt`
    that turns a crash into a rolling restart. It's worth doing whether or not sites are consolidated.
+   Implemented, not yet released (`Watchdog.kt`): draining keeps serving, because requests arrive
+   until the pod leaves the endpoints, and exits once at least 5 s have passed with no job running,
+   or after 25 s. SIGTERM, a containment failure, cache poisoning and a stall all drain.
    **Containment failures need the same treatment.** `SandboxContainmentFailure` extends
    `Throwable`, not `Exception`, and the `POST /` handler used to catch only `Exception`, so the
    failure escaped to Ktor, which answered `500` and kept serving with the task's unstoppable threads
    and class loader left behind (see the release notes under In-Process Callers). The server now
-   catches it, answers `503` and exits (2026.12.1); it should drain instead once
-   draining exists. Questioner 2026.12.1 halts on it the same way.
+   catches it, answers `503` and exits (2026.12.1), and now drains first (unreleased). Questioner
+   2026.12.1 halts on it the same way.
    **A watchdog for stalls, using the same rule as Questioner.** Time each job from the moment it
    gets its slot, so compilation counts. Readiness fails only when every slot is held by a job older
    than 10 s, or when any job is older than 30 s. A job past 120 s triggers drain and exit. Liveness
    never fails on this. The rule targets a stalled pod, not a slow job: a legitimate 15 s Kotlin
    compile (the Fall 2026 maximum) doesn't pull the pod, and both replicas can't drop out together
    on ordinary slow work, which would leave the Service with no endpoints. This needs a readiness
-   endpoint separate from `/version`, which stays as the liveness check.
+   endpoint separate from `/version`, which stays as the liveness check. Implemented, not yet
+   released, as `GET /ready`. Until the admission gate exists, a job is timed from the start of
+   `Request.run()`, and the slot count is the sandbox pool size (`WATCHDOG_SLOTS`).
    The 10 s readiness stage keeps new requests off a stalled pod, but requests already on it wait out
    their caller's timeout, because no caller retries elsewhere. cs124's committed callers (47777e4cc,
    not deployed) wait 45 s (servers/questioner, then `503`) and 60 s (questionable grading, then the

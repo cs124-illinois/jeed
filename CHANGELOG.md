@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `GET /ready` on the server, a readiness check driven by a watchdog, separate from `/version`, which
+  stays the liveness check. It fails with `503` when every slot is held by a job older than 10 s, when
+  any job is older than 30 s, or while the server drains. The body reports the running jobs, the oldest
+  job's age, the slot count and any drain. Point Kubernetes readiness probes here.
+- The server drains before it exits. Draining fails readiness but keeps serving, since requests keep
+  arriving until the pod leaves the Service's endpoints, and ends once at least 5 s have passed and no
+  job is running, or after 25 s at the latest. A job running past 120 s starts a drain, and the server
+  exits without waiting for it.
+- Settings: `WATCHDOG_SLOTS` (default: the sandbox pool size), `WATCHDOG_ALLSLOTSMS` (10000),
+  `WATCHDOG_ANYJOBMS` (30000), `WATCHDOG_STALLMS` (120000), `WATCHDOG_DRAINMINMS` (5000) and
+  `WATCHDOG_DRAINMAXMS` (25000).
+
+### Changed
+
+- `SIGTERM` drains the server before it exits, so requests in flight during a rollout finish instead
+  of failing. `SIGINT` still exits at once.
+- A sandbox containment failure, and a cache-poisoning exit with `SHUTDOWN_ON_CACHE_POISONING` set,
+  drain the server instead of exiting at once, so other requests in flight finish.
+
 ## 2026.12.1
 
 ### Fixed
