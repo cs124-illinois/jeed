@@ -13,9 +13,11 @@ import edu.illinois.cs.cs125.jeed.core.serializers.JeedJson
 import edu.illinois.cs.cs125.jeed.core.warm
 import io.github.nhubbard.konf.source.json.toJson
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
@@ -27,13 +29,18 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import sun.misc.Signal
 import sun.misc.SignalHandler
 import java.lang.management.ManagementFactory
 import java.time.Instant
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Level
 import kotlin.system.exitProcess
@@ -67,9 +74,41 @@ private val startTime = Instant.now()
 
 val currentStatus = Status()
 
+internal var gate = configuration[GateConfig.slots].let { slots ->
+    Gate(
+        Gate.Settings(
+            slots = slots,
+            classes = listOf(
+                Gate.ClassSettings(
+                    COURSE_CLASS,
+                    maxSlots = slots,
+                    maxQueued = configuration[GateConfig.courseMaxQueued],
+                    maxWaitMS = configuration[GateConfig.courseMaxWaitMS],
+                ),
+                Gate.ClassSettings(
+                    PUBLIC_CLASS,
+                    maxSlots = configuration[GateConfig.publicMaxSlots].takeIf { it > 0 }?.coerceAtMost(slots)
+                        ?: (slots / 2).coerceAtLeast(1),
+                    maxQueued = configuration[GateConfig.publicMaxQueued],
+                    maxWaitMS = configuration[GateConfig.publicMaxWaitMS],
+                ),
+            ),
+            defaultClass = configuration[GateConfig.defaultClass],
+        ),
+    )
+}
+
+// Admitted jobs run here, not on Netty's call threads, where a long compile would stall every other
+// connection on the same event loop, health probes included. The gate admits no more jobs than there are
+// threads. Execution suspends while the sandbox runs the task, so a thread is only busy during compilation.
+private val jobThreadCount = AtomicInteger(0)
+private val jobDispatcher = Executors.newFixedThreadPool(gate.settings.slots) { runnable ->
+    Thread(runnable, "jeed-job-${jobThreadCount.incrementAndGet()}").apply { isDaemon = true }
+}.asCoroutineDispatcher()
+
 internal var watchdog = Watchdog(
     Watchdog.Settings(
-        slots = configuration[WatchdogConfig.slots],
+        slots = gate.settings.slots,
         allSlotsMS = configuration[WatchdogConfig.allSlotsMS],
         anyJobMS = configuration[WatchdogConfig.anyJobMS],
         stallMS = configuration[WatchdogConfig.stallMS],
@@ -77,6 +116,18 @@ internal var watchdog = Watchdog(
         drainMaxMS = configuration[WatchdogConfig.drainMaxMS],
     ),
 )
+
+const val REQUEST_CLASS_HEADER = "X-Request-Class"
+private const val RETRY_AFTER_SECONDS = 1
+
+/** The body of a `503`: `shed` when the gate turned the request away, `draining` when the server is on its way out. */
+@Serializable
+data class Unavailable(val error: String, val reason: String, val requestClass: String? = null)
+
+private suspend fun ApplicationCall.respondUnavailable(body: Unavailable) {
+    response.headers.append(HttpHeaders.RetryAfter, RETRY_AFTER_SECONDS.toString())
+    respond(HttpStatusCode.ServiceUnavailable, body)
+}
 
 private fun drainAndExit(reason: Watchdog.DrainReason) {
     watchdog.startDrain(reason) { exitProcess(-1) }
@@ -211,9 +262,20 @@ fun Application.jeed() {
             }
             val parseTime = System.currentTimeMillis() - parseStart
 
+            // After a containment failure or cache poisoning this JVM is broken. Finish what is running, but
+            // send new work elsewhere.
+            watchdog.draining?.takeIf { it.refusesNewWork }?.also { reason ->
+                logger.warn { "REQUEST $requestId: refused while draining (${reason.name})" }
+                call.respondUnavailable(Unavailable("draining", reason.name.lowercase()))
+                return@post
+            }
+            val requestClass = gate.classFor(call.request.headers[REQUEST_CLASS_HEADER])
+
             try {
                 val runStart = System.currentTimeMillis()
-                val result = watchdog.track { runJob(job) }
+                val result = gate.withSlot(requestClass) {
+                    withContext(jobDispatcher) { watchdog.track { runJob(job) } }
+                }
                 val runTime = System.currentTimeMillis() - runStart
                 currentStatus.lastRequest = Instant.now()
 
@@ -236,6 +298,9 @@ fun Application.jeed() {
                         drainAndExit(Watchdog.DrainReason.CACHE_POISONING)
                     }
                 }
+            } catch (e: Gate.Shed) {
+                logger.warn { "REQUEST $requestId: shed after ${System.currentTimeMillis() - requestStart}ms: ${e.message}" }
+                call.respondUnavailable(Unavailable("shed", e.reason.name.lowercase(), e.requestClass))
             } catch (e: SandboxContainmentFailure) {
                 // The sandbox could not stop the task's threads. They keep running for the life of the JVM, holding
                 // CPU and their class loader, and nothing will try again. SandboxContainmentFailure is a Throwable, not

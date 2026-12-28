@@ -4,6 +4,17 @@
 
 ### Added
 
+- Admission control on the server. At most `GATE_SLOTS` jobs run at once (default: the sandbox pool
+  size), and a job holds its slot from compilation through execution. The rest wait in one queue per
+  class, `course` above `public`. `public` may hold at most half the slots (`GATE_PUBLICMAXSLOTS`),
+  which keeps the others free for course work. A request arriving at a full queue, or still waiting
+  after the class's limit, gets `503` with `Retry-After: 1` and a JSON body
+  (`{"error":"shed","reason":"queue"|"wait","requestClass":...}`) instead of waiting forever. The
+  limits are 64 queued and 10 s for `course` (`GATE_COURSEMAXQUEUED`, `GATE_COURSEMAXWAITMS`) and 16
+  queued and 3 s for `public` (`GATE_PUBLICMAXQUEUED`, `GATE_PUBLICMAXWAITMS`).
+- The `X-Request-Class` header. A request runs as `GATE_DEFAULTCLASS` (default `course`) unless the
+  header asks for a lower class. It can never ask for a higher one, and an unknown class gets the
+  lowest.
 - `GET /ready` on the server, a readiness check driven by a watchdog, separate from `/version`, which
   stays the liveness check. It fails with `503` when every slot is held by a job older than 10 s, when
   any job is older than 30 s, or while the server drains. The body reports the running jobs, the oldest
@@ -12,16 +23,20 @@
   arriving until the pod leaves the Service's endpoints, and ends once at least 5 s have passed and no
   job is running, or after 25 s at the latest. A job running past 120 s starts a drain, and the server
   exits without waiting for it.
-- Settings: `WATCHDOG_SLOTS` (default: the sandbox pool size), `WATCHDOG_ALLSLOTSMS` (10000),
-  `WATCHDOG_ANYJOBMS` (30000), `WATCHDOG_STALLMS` (120000), `WATCHDOG_DRAINMINMS` (5000) and
-  `WATCHDOG_DRAINMAXMS` (25000).
+- Watchdog settings: `WATCHDOG_ALLSLOTSMS` (10000), `WATCHDOG_ANYJOBMS` (30000), `WATCHDOG_STALLMS`
+  (120000), `WATCHDOG_DRAINMINMS` (5000) and `WATCHDOG_DRAINMAXMS` (25000). Its slot count is the
+  gate's.
 
 ### Changed
 
+- Jobs run on their own threads (`jeed-job-N`), not on Netty's call threads. A long compile used to
+  stall every other connection on the same event loop, health probes included.
 - `SIGTERM` drains the server before it exits, so requests in flight during a rollout finish instead
   of failing. `SIGINT` still exits at once.
 - A sandbox containment failure, and a cache-poisoning exit with `SHUTDOWN_ON_CACHE_POISONING` set,
-  drain the server instead of exiting at once, so other requests in flight finish.
+  drain the server instead of exiting at once, so other requests in flight finish. New requests
+  during such a drain get `503` with `Retry-After: 1` and `{"error":"draining",...}`, since that JVM
+  is broken.
 
 ## 2026.12.1
 

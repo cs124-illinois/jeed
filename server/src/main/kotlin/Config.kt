@@ -51,7 +51,7 @@ object Limits : ConfigSpec() {
     }
 }
 
-// The sandbox pool's size, which is also how many jobs the watchdog treats as filling the pod.
+// The sandbox pool's size. More slots than that would only move the queue into the sandbox.
 @Suppress("TooGenericExceptionCaught")
 private val defaultSlots = Runtime.getRuntime().availableProcessors().let { processors ->
     try {
@@ -61,8 +61,29 @@ private val defaultSlots = Runtime.getRuntime().availableProcessors().let { proc
     }
 }
 
-object WatchdogConfig : ConfigSpec("watchdog") {
+private const val DEFAULT_COURSE_MAX_QUEUED = 64
+private const val DEFAULT_COURSE_MAX_WAIT_MS = 10_000L
+private const val DEFAULT_PUBLIC_MAX_QUEUED = 16
+private const val DEFAULT_PUBLIC_MAX_WAIT_MS = 3_000L
+
+const val COURSE_CLASS = "course"
+const val PUBLIC_CLASS = "public"
+
+// Classes are course, then public. Public may hold at most half the slots unless publicMaxSlots says
+// otherwise, which keeps the rest free for course work.
+object GateConfig : ConfigSpec("gate") {
     val slots by optional(defaultSlots)
+
+    // Requests are this class unless they ask for a lower one with X-Request-Class.
+    val defaultClass by optional(COURSE_CLASS)
+    val courseMaxQueued by optional(DEFAULT_COURSE_MAX_QUEUED)
+    val courseMaxWaitMS by optional(DEFAULT_COURSE_MAX_WAIT_MS)
+    val publicMaxSlots by optional(0)
+    val publicMaxQueued by optional(DEFAULT_PUBLIC_MAX_QUEUED)
+    val publicMaxWaitMS by optional(DEFAULT_PUBLIC_MAX_WAIT_MS)
+}
+
+object WatchdogConfig : ConfigSpec("watchdog") {
     val allSlotsMS by optional(Watchdog.DEFAULT_ALL_SLOTS_MS)
     val anyJobMS by optional(Watchdog.DEFAULT_ANY_JOB_MS)
     val stallMS by optional(Watchdog.DEFAULT_STALL_MS)
@@ -73,6 +94,7 @@ object WatchdogConfig : ConfigSpec("watchdog") {
 val configuration = Config {
     addSpec(TopLevel)
     addSpec(Limits)
+    addSpec(GateConfig)
     addSpec(WatchdogConfig)
 }.let {
     if (File("config.yaml").exists() && File("config.yaml").length() > 0) {

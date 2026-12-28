@@ -86,6 +86,14 @@ dedicated dispatcher instead of the Netty call threads:
 This is a few hundred lines in `server/`: a small weighted gate built on coroutine `Mutex` and
 `CompletableDeferred`, plus config and tests. It needs no change in `core/`.
 
+**Implemented, not yet released (`Gate.kt`),** except fairness within a class, which is FIFO until the
+per-user limits of section 6 exist. Until tokens exist (section 2), every request is `GATE_DEFAULTCLASS`
+(default `course`, so today's per-site backends keep all their slots), and `X-Request-Class` can only
+lower it. A shared pod serving public sites must not run that way: it needs tokens first, or
+`GATE_DEFAULTCLASS=public`. In a test on the real server with two slots, 40 simultaneous public Kotlin
+compiles and 6 course requests gave: all 6 course requests answered within 0.9 s, 11 public requests
+served and 29 shed with `503` at 3 s, and 25 of 25 `/version` probes answered within 13 ms.
+
 ### 2. Where the Class Comes From: Per-Caller Tokens
 
 The backend should not trust a class claimed in a request header by itself. Instead:
@@ -179,8 +187,11 @@ Mitigations, in order of value:
    compile (the Fall 2026 maximum) doesn't pull the pod, and both replicas can't drop out together
    on ordinary slow work, which would leave the Service with no endpoints. This needs a readiness
    endpoint separate from `/version`, which stays as the liveness check. Implemented, not yet
-   released, as `GET /ready`. Until the admission gate exists, a job is timed from the start of
-   `Request.run()`, and the slot count is the sandbox pool size (`WATCHDOG_SLOTS`).
+   released, as `GET /ready`. A job is timed from the moment it gets its slot, and the slot count
+   is the gate's (`GATE_SLOTS`). During a containment-failure or cache-poisoning drain, new requests
+   get `503` with `Retry-After`, because that JVM is broken; after SIGTERM or a stall they are still
+   served. Questioner differs on purpose: it halts at once on cache poisoning, since its results are
+   stored grades.
    The 10 s readiness stage keeps new requests off a stalled pod, but requests already on it wait out
    their caller's timeout, because no caller retries elsewhere. cs124's committed callers (47777e4cc,
    not deployed) wait 45 s (servers/questioner, then `503`) and 60 s (questionable grading, then the

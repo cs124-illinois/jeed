@@ -48,11 +48,12 @@ class Watchdog(
         }
     }
 
-    enum class DrainReason(val description: String) {
+    /** Why the server is draining. [refusesNewWork] marks a JVM too broken to give new requests to. */
+    enum class DrainReason(val description: String, val refusesNewWork: Boolean = false) {
         SIGTERM("received SIGTERM"),
         STALL("a job has run past the stall limit"),
-        CONTAINMENT_FAILURE("the sandbox could not stop a task's threads"),
-        CACHE_POISONING("a failed static initialization may have poisoned the class cache"),
+        CONTAINMENT_FAILURE("the sandbox could not stop a task's threads", refusesNewWork = true),
+        CACHE_POISONING("a failed static initialization may have poisoned the class cache", refusesNewWork = true),
     }
 
     @Serializable
