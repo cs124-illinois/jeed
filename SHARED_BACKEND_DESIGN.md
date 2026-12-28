@@ -1,10 +1,10 @@
 # Shared Jeed Backend: Request Prioritization Design
 
-Status: accepted as a design, December 2026; implementation has not started. Geoff accepted the
-consolidation design (classes, reservation, per-caller tokens, per-user limits, two shared pods) on
-2026-12-27, and wants the shared pools in a new `cs1` namespace. Cluster-side decisions
-(PriorityClasses, the `cs1` namespace, replica counts, alerts) belong to the fleet session; this
-covers the request-level design inside Jeed and its proxy.
+Status: accepted as a design on 2026-12-27 and revised on 2026-12-28 (see The Backend and Proxy Split
+below, which overrides the sections it names). The backend side is implemented but not released;
+the proxy side has not started. Geoff wants the shared pools in a new `cs1` namespace. Cluster-side
+decisions (PriorityClasses, the `cs1` namespace, replica counts, alerts) belong to the fleet session;
+this covers the request-level design inside Jeed and its proxy.
 
 Four standalone fixes from this work shipped in Jeed 2026.12.1:
 
@@ -24,6 +24,57 @@ without letting any single user, signed in or not, flood the backend (section 6)
 Quizzes do not use the Jeed server: Geoff confirmed that "Jeed doesn't get used during quizzes,
 just questioner." For Jeed, all cs124 traffic is therefore `course`, and learncs.online and jeed.run
 are `public`.
+
+## The Backend and Proxy Split
+
+Geoff's decisions on 2026-12-28. Where a later section disagrees, this one wins.
+
+**The principle.** The backend stays as close to stateless as it can and knows nothing about users,
+accounts or sites. It offers mechanisms. A proxy decides who gets what. Anyone should be able to stand
+up a backend with no configuration and put their own frontend in front of it by sending one header.
+
+**The backend offers:**
+
+- **Priority levels, not classes.** A small ordered list of levels, by default `high` and `low`, each
+  with a slot cap, a queue limit and a wait limit. The names `course` and `public` were site policy
+  and are gone from the backend. A request asks for a level with `X-Request-Priority` (it was
+  `X-Request-Class`). Ordering alone isn't enough, because jobs can't be preempted, so levels need
+  per-level settings and stay a short configured list, not an open-ended number. `gate.levels` in
+  `config.yaml` replaces the default two.
+- **A token per caller.** A caller is a proxy or frontend, never a person. The token sets how high a
+  level that caller may ask for (`maxPriority`), its default (`defaultPriority`) and its execution
+  limits. Once any caller is configured, a request with no token or an unknown one gets `401`, so a
+  misconfigured caller fails loudly; this replaces "no token means `public`" in section 2. A backend
+  with no callers configured is open and runs everything as `GATE_DEFAULTPRIORITY` (default `high`).
+  Every caller of a backend must therefore send its token before that backend gets a caller list.
+- **Clear refusals.** `503` with `Retry-After` when it sheds or is draining a broken JVM.
+- **Health endpoints.** `/ready` and `/version`.
+- Still to build: dropping a queued request when its caller disconnects, and metrics.
+
+The backend's only state is what is running and queued now, plus counters: in memory, gone on
+restart, none of it per user.
+
+**The proxy owns:**
+
+- Sign-in and user identity, and the choice of level: cs124's proxy sends `high` for a signed-in
+  student and `low` otherwise; learncs.online sends `low`.
+- **Per-user limits, which move here from the backend.** Section 6's limits (running at once, queued,
+  rate, burst, `429` with `Retry-After`, the penalty box) are enforced in `js/proxy`, keyed as section
+  6 describes. The backend never sees a user key: **`X-User-Key`, `requireUserKey`, per-key queues and
+  round-robin in the backend are dropped.** With each user held to one running request and a couple
+  waiting at the proxy, no user can put more than about three requests into a backend queue, so FIFO
+  within a level is fair enough. The limits are per proxy replica, as the backend's would have been
+  per pod.
+- Sending the token and level, stripping those headers from browsers, a timeout on the backend call,
+  aborting on disconnect, and passing `429` and `503` through.
+
+**What this costs.** jeed.run's API calls its backend directly, so it needs its own limiter or relies
+on the `low` cap. Anything holding a token that bypasses a proxy gets no per-user limit, only its
+level's cap. The header names shared with Questioner (`X-Request-Class`, `X-User-Key`) no longer
+apply to Jeed; Geoff wants the same split relayed to Questioner.
+
+In the sections below, read `course` as `high`, `public` as `low`, and `X-Request-Class` as
+`X-Request-Priority`.
 
 ## How a Backend Handles Concurrency Today
 
@@ -86,11 +137,8 @@ dedicated dispatcher instead of the Netty call threads:
 This is a few hundred lines in `server/`: a small weighted gate built on coroutine `Mutex` and
 `CompletableDeferred`, plus config and tests. It needs no change in `core/`.
 
-**Implemented, not yet released (`Gate.kt`),** except fairness within a class, which is FIFO until the
-per-user limits of section 6 exist. Until tokens exist (section 2), every request is `GATE_DEFAULTCLASS`
-(default `course`, so today's per-site backends keep all their slots), and `X-Request-Class` can only
-lower it. A shared pod serving public sites must not run that way: it needs tokens first, or
-`GATE_DEFAULTCLASS=public`. In a test on the real server with two slots, 40 simultaneous public Kotlin
+**Implemented, not yet released (`Gate.kt`),** with levels named `high` and `low`. Within a level the
+queue is FIFO, and stays that way now that per-user limits live in the proxy. In a test on the real server with two slots, 40 simultaneous public Kotlin
 compiles and 6 course requests gave: all 6 course requests answered within 0.9 s, 11 public requests
 served and 29 shed with `503` at 3 s, and 25 of 25 `/version` probes answered within 13 ms.
 
@@ -114,6 +162,16 @@ The backend should not trust a class claimed in a request header by itself. Inst
   `js/proxy`.
 - A NetworkPolicy that limits the backend Service to the proxies is good defense in depth, but
   tokens shouldn't depend on it.
+
+**Implemented, not yet released (`Callers.kt`).** The list comes from `JEED_CALLERS` (JSON) or the
+file `JEED_CALLERS_FILE` names, kept out of the main configuration because that is logged at startup.
+Only token hashes are kept. **Geoff's decision (2026-12-28), which replaces "no token means `public`"
+above: once any caller is configured, a request with no token or an unknown one gets `401`,** so a
+misconfigured caller fails loudly instead of quietly running as `public`. A server with no callers
+configured stays open and runs everything as `GATE_DEFAULTPRIORITY` (default `high`), which keeps
+today's per-site backends unchanged. The rollout order follows from that: every caller of a backend
+must send its token before that backend gets a caller list. Health probes need no token. Per-caller `limits` (section 3) are implemented too: they lower
+the server's `LIMITS_*` values for that caller, as default and cap.
 
 I rejected separate ports per class. They give the same trust model as tokens, but every new site or
 class means a new port, Service and probe, and the server would need multiple Netty connectors.
@@ -211,6 +269,11 @@ The alerts that matter are "any `course` request waited more than X s or was she
 limiting in a class exceeded Y a minute."
 
 ### 6. Per-User Abuse Protection
+
+**Revised 2026-12-28: these limits are enforced in the proxy, not the backend** (see The Backend and
+Proxy Split). The threat, the key derivation, the client-address rules and the limit values below
+still stand. The decision paragraph, the `X-User-Key` header, `requireUserKey` and round-robin in the
+backend do not.
 
 The threat Geoff named is a signed-in student, or an agent driving their account, flooding the
 backend, most likely by mistake: a retry loop or a misunderstood instruction rather than an attack.

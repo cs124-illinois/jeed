@@ -74,28 +74,10 @@ private val startTime = Instant.now()
 
 val currentStatus = Status()
 
-internal var gate = configuration[GateConfig.slots].let { slots ->
-    Gate(
-        Gate.Settings(
-            slots = slots,
-            classes = listOf(
-                Gate.ClassSettings(
-                    COURSE_CLASS,
-                    maxSlots = slots,
-                    maxQueued = configuration[GateConfig.courseMaxQueued],
-                    maxWaitMS = configuration[GateConfig.courseMaxWaitMS],
-                ),
-                Gate.ClassSettings(
-                    PUBLIC_CLASS,
-                    maxSlots = configuration[GateConfig.publicMaxSlots].takeIf { it > 0 }?.coerceAtMost(slots)
-                        ?: (slots / 2).coerceAtLeast(1),
-                    maxQueued = configuration[GateConfig.publicMaxQueued],
-                    maxWaitMS = configuration[GateConfig.publicMaxWaitMS],
-                ),
-            ),
-            defaultClass = configuration[GateConfig.defaultClass],
-        ),
-    )
+internal var gate = Gate(Gate.Settings(configuration[GateConfig.slots], configuration.gateLevels()))
+
+internal var callers = configuration[GateConfig.defaultPriority].let { openPriority ->
+    Callers(Callers.configured(), gate.settings.levels.map { it.name }, Caller(Callers.ANONYMOUS, openPriority, openPriority))
 }
 
 // Admitted jobs run here, not on Netty's call threads, where a long compile would stall every other
@@ -117,12 +99,12 @@ internal var watchdog = Watchdog(
     ),
 )
 
-const val REQUEST_CLASS_HEADER = "X-Request-Class"
+const val REQUEST_PRIORITY_HEADER = "X-Request-Priority"
 private const val RETRY_AFTER_SECONDS = 1
 
 /** The body of a `503`: `shed` when the gate turned the request away, `draining` when the server is on its way out. */
 @Serializable
-data class Unavailable(val error: String, val reason: String, val requestClass: String? = null)
+data class Unavailable(val error: String, val reason: String, val priority: String? = null)
 
 private suspend fun ApplicationCall.respondUnavailable(body: Unavailable) {
     response.headers.append(HttpHeaders.RetryAfter, RETRY_AFTER_SECONDS.toString())
@@ -251,9 +233,15 @@ fun Application.jeed() {
             val requestStart = System.currentTimeMillis()
             logger.info { "REQUEST $requestId: started" }
 
+            val caller = callers.resolve(call.request.headers[HttpHeaders.Authorization])
+            if (caller == null) {
+                call.response.headers.append(HttpHeaders.WWWAuthenticate, "Bearer")
+                call.respondText("A valid bearer token is required", status = HttpStatusCode.Unauthorized)
+                return@post
+            }
             val parseStart = System.currentTimeMillis()
             val job = try {
-                call.receive<Request>().check()
+                call.receive<Request>().check(caller.limits)
             } catch (e: Exception) {
                 logger.warn { "REQUEST $requestId: parse failed after ${System.currentTimeMillis() - parseStart}ms" }
                 logger.warn { e.getStackTraceAsString() }
@@ -269,11 +257,11 @@ fun Application.jeed() {
                 call.respondUnavailable(Unavailable("draining", reason.name.lowercase()))
                 return@post
             }
-            val requestClass = gate.classFor(call.request.headers[REQUEST_CLASS_HEADER])
+            val priority = callers.priorityFor(caller, call.request.headers[REQUEST_PRIORITY_HEADER])
 
             try {
                 val runStart = System.currentTimeMillis()
-                val result = gate.withSlot(requestClass) {
+                val result = gate.withSlot(priority) {
                     withContext(jobDispatcher) { watchdog.track { runJob(job) } }
                 }
                 val runTime = System.currentTimeMillis() - runStart
@@ -300,7 +288,7 @@ fun Application.jeed() {
                 }
             } catch (e: Gate.Shed) {
                 logger.warn { "REQUEST $requestId: shed after ${System.currentTimeMillis() - requestStart}ms: ${e.message}" }
-                call.respondUnavailable(Unavailable("shed", e.reason.name.lowercase(), e.requestClass))
+                call.respondUnavailable(Unavailable("shed", e.reason.name.lowercase(), e.priority))
             } catch (e: SandboxContainmentFailure) {
                 // The sandbox could not stop the task's threads. They keep running for the life of the JVM, holding
                 // CPU and their class loader, and nothing will try again. SandboxContainmentFailure is a Throwable, not
@@ -335,6 +323,13 @@ fun main(@Suppress("unused") unused: Array<String>) {
     logger.info { "Max heap: ${Runtime.getRuntime().maxMemory() / 1024 / 1024}MB" }
     logger.info { Status().toJson() }
     logger.info { configuration.toJson.toText() }
+    logger.info {
+        if (callers.required) {
+            "Callers: ${callers.names.joinToString()}; requests need a token"
+        } else {
+            "No callers configured; every request runs as ${callers.anonymous.maxPriority}"
+        }
+    }
 
     setupSignalHandlers()
     setupShutdownHook()

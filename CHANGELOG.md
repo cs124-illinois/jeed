@@ -6,15 +6,27 @@
 
 - Admission control on the server. At most `GATE_SLOTS` jobs run at once (default: the sandbox pool
   size), and a job holds its slot from compilation through execution. The rest wait in one queue per
-  class, `course` above `public`. `public` may hold at most half the slots (`GATE_PUBLICMAXSLOTS`),
-  which keeps the others free for course work. A request arriving at a full queue, or still waiting
-  after the class's limit, gets `503` with `Retry-After: 1` and a JSON body
-  (`{"error":"shed","reason":"queue"|"wait","requestClass":...}`) instead of waiting forever. The
-  limits are 64 queued and 10 s for `course` (`GATE_COURSEMAXQUEUED`, `GATE_COURSEMAXWAITMS`) and 16
-  queued and 3 s for `public` (`GATE_PUBLICMAXQUEUED`, `GATE_PUBLICMAXWAITMS`).
-- The `X-Request-Class` header. A request runs as `GATE_DEFAULTCLASS` (default `course`) unless the
-  header asks for a lower class. It can never ask for a higher one, and an unknown class gets the
-  lowest.
+  priority level. By default there are two, `high` above `low`, and `low` may hold at most half the
+  slots (`GATE_LOWMAXSLOTS`), which keeps the others free for `high`. A request arriving at a full
+  queue, or still waiting after its level's limit, gets `503` with `Retry-After: 1` and a JSON body
+  (`{"error":"shed","reason":"queue"|"wait","priority":...}`) instead of waiting forever. The limits
+  are 64 queued and 10 s for `high` (`GATE_HIGHMAXQUEUED`, `GATE_HIGHMAXWAITMS`) and 16 queued and 3 s
+  for `low` (`GATE_LOWMAXQUEUED`, `GATE_LOWMAXWAITMS`). `gate.levels` in `config.yaml` replaces the
+  two with any ordered list of levels, each with `name`, `maxSlots`, `maxQueued` and `maxWaitMS`. The
+  server knows only levels; which requests deserve which is up to its callers.
+- Per-caller bearer tokens. `JEED_CALLERS` (JSON), or the file `JEED_CALLERS_FILE` names, lists
+  callers as `{"name", "token", "maxPriority", "defaultPriority", "limits"}`. A request with
+  `Authorization: Bearer <token>` runs as that caller. A caller is a frontend or proxy, not a person.
+  Tokens must be at least 16 characters, only their hashes are kept, and they are never logged.
+- The `X-Request-Priority` header. A request may ask for any level up to its caller's `maxPriority`,
+  never above it, and gets the caller's `defaultPriority` when it doesn't ask. An unknown level gets
+  the lowest.
+- Once any caller is configured, a request with no token, or an unknown one, gets `401`. A server
+  with no callers stays open, as before, and runs every request as `GATE_DEFAULTPRIORITY` (default
+  `high`).
+- Per-caller limits. A caller's `limits` (`timeout`, `maxExtraThreads`, `maxOutputLines`,
+  `maxIOBytes`, `lineCountLimit`, `memoryTotalLimit`, `memoryAllocationLimit`) lower the server's
+  `LIMITS_*` values for that caller's requests, as both default and cap. They can't raise them.
 - `GET /ready` on the server, a readiness check driven by a watchdog, separate from `/version`, which
   stays the liveness check. It fails with `503` when every slot is held by a job older than 10 s, when
   any job is older than 30 s, or while the server drains. The body reports the running jobs, the oldest

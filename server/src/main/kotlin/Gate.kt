@@ -8,79 +8,61 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 
 /**
- * Admission control: at most [Settings.slots] jobs run at once, and the rest wait in one queue per class.
+ * Admission control: at most [Settings.slots] jobs run at once, and the rest wait in one queue per level.
  *
  * A job holds its slot for its whole run, compilation included. When a slot frees, the first waiter of the
- * highest class that is under its own cap gets it. Jobs can't be preempted, so ordering alone would still let
- * a lower class fill every slot just before higher-class work arrives. Each class therefore has a cap on the
- * slots it may hold ([ClassSettings.maxSlots]), which keeps the remainder free for the classes above it.
+ * highest level that is under its own cap gets it. Jobs can't be preempted, so ordering alone would still let
+ * a lower level fill every slot just before higher-level work arrives. Each level therefore has a cap on the
+ * slots it may hold ([Level.maxSlots]), which keeps the remainder free for the levels above it.
  *
- * Nothing waits forever. A request arriving at a full queue, or still waiting after [ClassSettings.maxWaitMS],
+ * Nothing waits forever. A request arriving at a full queue, or still waiting after [Level.maxWaitMS],
  * is shed with [Shed], which the server answers with `503`.
  */
 class Gate(val settings: Settings) {
-    /** One request class. [Settings.classes] lists them highest priority first. */
-    data class ClassSettings(val name: String, val maxSlots: Int, val maxQueued: Int, val maxWaitMS: Long) {
+    /** One request level. [Settings.levels] lists them highest priority first. */
+    data class Level(val name: String, val maxSlots: Int, val maxQueued: Int, val maxWaitMS: Long) {
         init {
-            require(name.isNotBlank()) { "a class needs a name" }
-            require(maxSlots > 0) { "class $name: maxSlots must be positive" }
-            require(maxQueued >= 0) { "class $name: maxQueued can't be negative" }
-            require(maxWaitMS > 0) { "class $name: maxWaitMS must be positive" }
+            require(name.isNotBlank()) { "a level needs a name" }
+            require(maxSlots > 0) { "level $name: maxSlots must be positive" }
+            require(maxQueued >= 0) { "level $name: maxQueued can't be negative" }
+            require(maxWaitMS > 0) { "level $name: maxWaitMS must be positive" }
         }
     }
 
-    data class Settings(val slots: Int, val classes: List<ClassSettings>, val defaultClass: String) {
+    data class Settings(val slots: Int, val levels: List<Level>) {
         init {
             require(slots > 0) { "slots must be positive" }
-            require(classes.isNotEmpty()) { "the gate needs at least one class" }
-            require(classes.map { it.name }.distinct().size == classes.size) { "class names must be unique" }
-            require(classes.any { it.name == defaultClass }) { "default class $defaultClass is not a class" }
+            require(levels.isNotEmpty()) { "the gate needs at least one level" }
+            require(levels.map { it.name }.distinct().size == levels.size) { "level names must be unique" }
         }
     }
 
     enum class ShedReason { QUEUE, WAIT }
 
-    class Shed(val requestClass: String, val reason: ShedReason) : Exception("shed ($requestClass, ${reason.name.lowercase()})")
+    class Shed(val priority: String, val reason: ShedReason) : Exception("shed ($priority, ${reason.name.lowercase()})")
 
     @Serializable
-    data class ClassSnapshot(val name: String, val running: Int, val queued: Int, val admitted: Long, val shed: Long)
+    data class LevelSnapshot(val name: String, val running: Int, val queued: Int, val admitted: Long, val shed: Long)
 
     @Serializable
-    data class Snapshot(val slots: Int, val running: Int, val classes: List<ClassSnapshot>)
+    data class Snapshot(val slots: Int, val running: Int, val levels: List<LevelSnapshot>)
 
     private class Waiter(val granted: CompletableDeferred<Unit> = CompletableDeferred())
 
-    private class ClassState(val settings: ClassSettings) {
+    private class LevelState(val settings: Level) {
         var running = 0
         val queue = ArrayDeque<Waiter>()
         var admitted = 0L
         var shed = 0L
     }
 
-    private val states = settings.classes.map { ClassState(it) }
+    private val states = settings.levels.map { LevelState(it) }
     private val byName = states.associateBy { it.settings.name }
-    private val defaultIndex = settings.classes.indexOfFirst { it.name == settings.defaultClass }
     private var running = 0
 
-    /**
-     * The class a request runs as. It may ask for any class at or below the default, never above it, and gets
-     * the default when it doesn't ask. An unknown name gets the lowest class.
-     */
-    fun classFor(requested: String?): String {
-        if (requested.isNullOrBlank()) {
-            return settings.defaultClass
-        }
-        val index = settings.classes.indexOfFirst { it.name.equals(requested.trim(), ignoreCase = true) }
-        return when {
-            index == -1 -> settings.classes.last().name
-            index < defaultIndex -> settings.defaultClass
-            else -> settings.classes[index].name
-        }
-    }
-
     /** Runs [block] holding a slot, waiting for one if need be. Throws [Shed] instead of waiting too long. */
-    suspend fun <T> withSlot(requestClass: String, block: suspend () -> T): T {
-        val state = byName[requestClass] ?: error("unknown class $requestClass")
+    suspend fun <T> withSlot(priority: String, block: suspend () -> T): T {
+        val state = byName[priority] ?: error("unknown level $priority")
         acquire(state)
         try {
             return block()
@@ -89,15 +71,15 @@ class Gate(val settings: Settings) {
         }
     }
 
-    private fun ClassState.hasRoom() = running < settings.maxSlots && this@Gate.running < this@Gate.settings.slots
+    private fun LevelState.hasRoom() = running < settings.maxSlots && this@Gate.running < this@Gate.settings.slots
 
-    private fun ClassState.take() {
+    private fun LevelState.take() {
         running++
         this@Gate.running++
         admitted++
     }
 
-    private suspend fun acquire(state: ClassState) {
+    private suspend fun acquire(state: LevelState) {
         val waiter = synchronized(this) {
             if (state.queue.isEmpty() && state.hasRoom()) {
                 state.take()
@@ -127,7 +109,7 @@ class Gate(val settings: Settings) {
         }
     }
 
-    private fun release(state: ClassState) {
+    private fun release(state: LevelState) {
         val granted = synchronized(this) {
             state.running--
             running--
@@ -146,6 +128,6 @@ class Gate(val settings: Settings) {
     fun snapshot() = Snapshot(
         settings.slots,
         running,
-        states.map { ClassSnapshot(it.settings.name, it.running, it.queue.size, it.admitted, it.shed) },
+        states.map { LevelSnapshot(it.settings.name, it.running, it.queue.size, it.admitted, it.shed) },
     )
 }

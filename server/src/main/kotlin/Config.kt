@@ -61,26 +61,57 @@ private val defaultSlots = Runtime.getRuntime().availableProcessors().let { proc
     }
 }
 
-private const val DEFAULT_COURSE_MAX_QUEUED = 64
-private const val DEFAULT_COURSE_MAX_WAIT_MS = 10_000L
-private const val DEFAULT_PUBLIC_MAX_QUEUED = 16
-private const val DEFAULT_PUBLIC_MAX_WAIT_MS = 3_000L
+private const val DEFAULT_HIGH_MAX_QUEUED = 64
+private const val DEFAULT_HIGH_MAX_WAIT_MS = 10_000L
+private const val DEFAULT_LOW_MAX_QUEUED = 16
+private const val DEFAULT_LOW_MAX_WAIT_MS = 3_000L
 
-const val COURSE_CLASS = "course"
-const val PUBLIC_CLASS = "public"
+const val HIGH_PRIORITY = "high"
+const val LOW_PRIORITY = "low"
 
-// Classes are course, then public. Public may hold at most half the slots unless publicMaxSlots says
-// otherwise, which keeps the rest free for course work.
+/** One priority level in `gate.levels`. A [maxSlots] of zero means every slot. */
+data class LevelConfig(val name: String = "", val maxSlots: Int = 0, val maxQueued: Int = 0, val maxWaitMS: Long = 0)
+
+// The server knows priority levels, not who deserves them: that is up to whatever calls it. By default there
+// are two, high and low, and low may hold at most half the slots, which keeps the rest free for high.
+// `levels`, highest first, replaces them with any others.
 object GateConfig : ConfigSpec("gate") {
     val slots by optional(defaultSlots)
 
-    // Requests are this class unless they ask for a lower one with X-Request-Class.
-    val defaultClass by optional(COURSE_CLASS)
-    val courseMaxQueued by optional(DEFAULT_COURSE_MAX_QUEUED)
-    val courseMaxWaitMS by optional(DEFAULT_COURSE_MAX_WAIT_MS)
-    val publicMaxSlots by optional(0)
-    val publicMaxQueued by optional(DEFAULT_PUBLIC_MAX_QUEUED)
-    val publicMaxWaitMS by optional(DEFAULT_PUBLIC_MAX_WAIT_MS)
+    // The priority of requests on a server with no callers configured. Once any caller is, every request
+    // needs a token and gets its priority from that.
+    val defaultPriority by optional(HIGH_PRIORITY)
+    val highMaxQueued by optional(DEFAULT_HIGH_MAX_QUEUED)
+    val highMaxWaitMS by optional(DEFAULT_HIGH_MAX_WAIT_MS)
+    val lowMaxSlots by optional(0)
+    val lowMaxQueued by optional(DEFAULT_LOW_MAX_QUEUED)
+    val lowMaxWaitMS by optional(DEFAULT_LOW_MAX_WAIT_MS)
+    val levels by optional(listOf<LevelConfig>())
+}
+
+/** The gate's levels, highest first, from a configuration. */
+fun Config.gateLevels(): List<Gate.Level> {
+    val slots = this[GateConfig.slots]
+    val configured = this[GateConfig.levels]
+    if (configured.isNotEmpty()) {
+        return configured.map { level ->
+            Gate.Level(
+                level.name,
+                maxSlots = level.maxSlots.takeIf { it > 0 }?.coerceAtMost(slots) ?: slots,
+                maxQueued = level.maxQueued,
+                maxWaitMS = level.maxWaitMS,
+            )
+        }
+    }
+    return listOf(
+        Gate.Level(HIGH_PRIORITY, slots, this[GateConfig.highMaxQueued], this[GateConfig.highMaxWaitMS]),
+        Gate.Level(
+            LOW_PRIORITY,
+            maxSlots = this[GateConfig.lowMaxSlots].takeIf { it > 0 }?.coerceAtMost(slots) ?: (slots / 2).coerceAtLeast(1),
+            maxQueued = this[GateConfig.lowMaxQueued],
+            maxWaitMS = this[GateConfig.lowMaxWaitMS],
+        ),
+    )
 }
 
 object WatchdogConfig : ConfigSpec("watchdog") {

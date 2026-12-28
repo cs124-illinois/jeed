@@ -1,5 +1,7 @@
 package edu.illinois.cs.cs125.jeed.server
 
+import io.github.nhubbard.konf.Config
+import io.github.nhubbard.konf.source.yaml.yaml
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldContainExactly
@@ -28,20 +30,18 @@ private const val LONG_WAIT_MS = 60_000L
 
 private fun gate(
     slots: Int = 4,
-    publicSlots: Int = 2,
-    courseQueued: Int = 8,
-    publicQueued: Int = 2,
-    courseWaitMS: Long = LONG_WAIT_MS,
-    publicWaitMS: Long = LONG_WAIT_MS,
-    defaultClass: String = COURSE_CLASS,
+    lowSlots: Int = 2,
+    highQueued: Int = 8,
+    lowQueued: Int = 2,
+    highWaitMS: Long = LONG_WAIT_MS,
+    lowWaitMS: Long = LONG_WAIT_MS,
 ) = Gate(
     Gate.Settings(
         slots,
         listOf(
-            Gate.ClassSettings(COURSE_CLASS, slots, courseQueued, courseWaitMS),
-            Gate.ClassSettings(PUBLIC_CLASS, publicSlots, publicQueued, publicWaitMS),
+            Gate.Level(HIGH_PRIORITY, slots, highQueued, highWaitMS),
+            Gate.Level(LOW_PRIORITY, lowSlots, lowQueued, lowWaitMS),
         ),
-        defaultClass,
     ),
 )
 
@@ -55,13 +55,13 @@ private class Holder(val release: CompletableDeferred<Unit>, val job: Job) {
 
 private fun CoroutineScope.hold(
     gate: Gate,
-    requestClass: String,
+    priority: String,
     label: String = "",
     order: MutableList<String>? = null,
 ): Holder {
     val release = CompletableDeferred<Unit>()
     val job = launch(start = CoroutineStart.UNDISPATCHED) {
-        gate.withSlot(requestClass) {
+        gate.withSlot(priority) {
             order?.add(label)
             release.await()
         }
@@ -69,40 +69,58 @@ private fun CoroutineScope.hold(
     return Holder(release, job)
 }
 
-private fun Gate.of(name: String) = snapshot().classes.first { it.name == name }
+private fun Gate.of(name: String) = snapshot().levels.first { it.name == name }
 
 private const val BODY = """{"label": "test", "snippet": "int i = 0;", "tasks": [ "compile", "execute" ]}"""
 
-private suspend fun ApplicationTestBuilder.submit(requestClass: String? = null): HttpResponse = client.post("/") {
+private suspend fun ApplicationTestBuilder.submit(priority: String? = null): HttpResponse = client.post("/") {
     header("content-type", "application/json")
-    requestClass?.also { header(REQUEST_CLASS_HEADER, it) }
+    priority?.also { header(REQUEST_PRIORITY_HEADER, it) }
     setBody(BODY)
 }
 
 class TestGate : StringSpec() {
     init {
-        "should clamp the requested class to the default" {
-            gate(defaultClass = COURSE_CLASS).also {
-                it.classFor(null) shouldBe COURSE_CLASS
-                it.classFor("") shouldBe COURSE_CLASS
-                it.classFor("course") shouldBe COURSE_CLASS
-                it.classFor(" Public ") shouldBe PUBLIC_CLASS
-                it.classFor("quiz") shouldBe PUBLIC_CLASS
+        "should default to a high and a low level, with low held to half the slots" {
+            Config { addSpec(GateConfig) }.from.yaml.string("gate:\n  slots: 6").gateLevels().also { levels ->
+                levels.map { it.name } shouldContainExactly listOf(HIGH_PRIORITY, LOW_PRIORITY)
+                levels.map { it.maxSlots } shouldContainExactly listOf(6, 3)
             }
-            gate(defaultClass = PUBLIC_CLASS).also {
-                it.classFor(null) shouldBe PUBLIC_CLASS
-                it.classFor("course") shouldBe PUBLIC_CLASS
-                it.classFor("public") shouldBe PUBLIC_CLASS
-            }
+            Config { addSpec(GateConfig) }.from.yaml.string("gate:\n  slots: 1").gateLevels().last().maxSlots shouldBe 1
+        }
+        "should take other levels from the configuration" {
+            val config = Config { addSpec(GateConfig) }.from.yaml.string(
+                """
+gate:
+  slots: 8
+  levels:
+    - name: quiz
+      maxQueued: 100
+      maxWaitMS: 20000
+    - name: course
+      maxSlots: 6
+      maxQueued: 64
+      maxWaitMS: 10000
+    - name: public
+      maxSlots: 2
+      maxQueued: 16
+      maxWaitMS: 3000
+                """.trim(),
+            )
+            config.gateLevels() shouldContainExactly listOf(
+                Gate.Level("quiz", 8, 100, 20_000),
+                Gate.Level("course", 6, 64, 10_000),
+                Gate.Level("public", 2, 16, 3_000),
+            )
         }
         "should run up to the slot count and queue the rest" {
             val gate = gate(slots = 2)
             val order = Collections.synchronizedList(mutableListOf<String>())
-            val first = hold(gate, COURSE_CLASS, "first", order)
-            val second = hold(gate, COURSE_CLASS, "second", order)
-            val third = hold(gate, COURSE_CLASS, "third", order)
+            val first = hold(gate, HIGH_PRIORITY, "first", order)
+            val second = hold(gate, HIGH_PRIORITY, "second", order)
+            val third = hold(gate, HIGH_PRIORITY, "third", order)
             gate.snapshot().running shouldBe 2
-            gate.of(COURSE_CLASS).queued shouldBe 1
+            gate.of(HIGH_PRIORITY).queued shouldBe 1
             order shouldContainExactly listOf("first", "second")
             first.finish()
             third.finish()
@@ -110,98 +128,98 @@ class TestGate : StringSpec() {
             order shouldContainExactly listOf("first", "second", "third")
             gate.snapshot().running shouldBe 0
         }
-        "should keep slots free for course work" {
-            val gate = gate(slots = 4, publicSlots = 2)
-            val publics = (1..3).map { hold(gate, PUBLIC_CLASS) }
-            gate.of(PUBLIC_CLASS).running shouldBe 2
-            gate.of(PUBLIC_CLASS).queued shouldBe 1
-            val courses = (1..2).map { hold(gate, COURSE_CLASS) }
-            gate.of(COURSE_CLASS).running shouldBe 2
-            gate.of(COURSE_CLASS).queued shouldBe 0
-            (courses + publics).forEach { it.finish() }
+        "should keep slots free for high work" {
+            val gate = gate(slots = 4, lowSlots = 2)
+            val lows = (1..3).map { hold(gate, LOW_PRIORITY) }
+            gate.of(LOW_PRIORITY).running shouldBe 2
+            gate.of(LOW_PRIORITY).queued shouldBe 1
+            val highs = (1..2).map { hold(gate, HIGH_PRIORITY) }
+            gate.of(HIGH_PRIORITY).running shouldBe 2
+            gate.of(HIGH_PRIORITY).queued shouldBe 0
+            (highs + lows).forEach { it.finish() }
         }
-        "should let course work use every slot" {
-            val gate = gate(slots = 4, publicSlots = 2)
-            val courses = (1..4).map { hold(gate, COURSE_CLASS) }
-            gate.of(COURSE_CLASS).running shouldBe 4
-            val public = hold(gate, PUBLIC_CLASS)
-            gate.of(PUBLIC_CLASS).queued shouldBe 1
-            courses.first().finish()
-            gate.of(PUBLIC_CLASS).running shouldBe 1
-            (courses.drop(1) + public).forEach { it.finish() }
+        "should let high work use every slot" {
+            val gate = gate(slots = 4, lowSlots = 2)
+            val highs = (1..4).map { hold(gate, HIGH_PRIORITY) }
+            gate.of(HIGH_PRIORITY).running shouldBe 4
+            val low = hold(gate, LOW_PRIORITY)
+            gate.of(LOW_PRIORITY).queued shouldBe 1
+            highs.first().finish()
+            gate.of(LOW_PRIORITY).running shouldBe 1
+            (highs.drop(1) + low).forEach { it.finish() }
         }
-        "should serve a waiting course request before a waiting public one" {
-            val gate = gate(slots = 1, publicSlots = 1)
+        "should serve a waiting high request before a waiting low one" {
+            val gate = gate(slots = 1, lowSlots = 1)
             val order = Collections.synchronizedList(mutableListOf<String>())
-            val running = hold(gate, PUBLIC_CLASS, "running", order)
-            val public = hold(gate, PUBLIC_CLASS, "public", order)
-            val course = hold(gate, COURSE_CLASS, "course", order)
+            val running = hold(gate, LOW_PRIORITY, "running", order)
+            val low = hold(gate, LOW_PRIORITY, "low", order)
+            val high = hold(gate, HIGH_PRIORITY, "high", order)
             running.finish()
-            course.finish()
-            public.finish()
-            order shouldContainExactly listOf("running", "course", "public")
+            high.finish()
+            low.finish()
+            order shouldContainExactly listOf("running", "high", "low")
         }
-        "should serve a class in arrival order" {
+        "should serve a level in arrival order" {
             val gate = gate(slots = 1)
             val order = Collections.synchronizedList(mutableListOf<String>())
-            val holders = listOf("a", "b", "c", "d").map { hold(gate, COURSE_CLASS, it, order) }
+            val holders = listOf("a", "b", "c", "d").map { hold(gate, HIGH_PRIORITY, it, order) }
             holders.forEach { it.finish() }
             order shouldContainExactly listOf("a", "b", "c", "d")
         }
         "should shed when the queue is full" {
-            val gate = gate(slots = 1, publicSlots = 1, publicQueued = 2)
-            val holders = (1..3).map { hold(gate, PUBLIC_CLASS) }
-            shouldThrow<Gate.Shed> { gate.withSlot(PUBLIC_CLASS) {} }.also {
+            val gate = gate(slots = 1, lowSlots = 1, lowQueued = 2)
+            val holders = (1..3).map { hold(gate, LOW_PRIORITY) }
+            shouldThrow<Gate.Shed> { gate.withSlot(LOW_PRIORITY) {} }.also {
                 it.reason shouldBe Gate.ShedReason.QUEUE
-                it.requestClass shouldBe PUBLIC_CLASS
+                it.priority shouldBe LOW_PRIORITY
             }
-            gate.of(PUBLIC_CLASS).shed shouldBe 1
-            // The course queue is separate.
-            val course = hold(gate, COURSE_CLASS)
-            gate.of(COURSE_CLASS).queued shouldBe 1
-            // The course request gets the slot first, so it has to finish before the queued public ones can.
-            (listOf(holders.first(), course) + holders.drop(1)).forEach { it.finish() }
+            gate.of(LOW_PRIORITY).shed shouldBe 1
+            // The high queue is separate.
+            val high = hold(gate, HIGH_PRIORITY)
+            gate.of(HIGH_PRIORITY).queued shouldBe 1
+            // The high request gets the slot first, so it has to finish before the queued low ones can.
+            (listOf(holders.first(), high) + holders.drop(1)).forEach { it.finish() }
         }
         "should shed a request that waits too long" {
-            val gate = gate(slots = 1, publicSlots = 1, publicWaitMS = 100)
-            val running = hold(gate, PUBLIC_CLASS)
-            shouldThrow<Gate.Shed> { gate.withSlot(PUBLIC_CLASS) {} }.reason shouldBe Gate.ShedReason.WAIT
-            gate.of(PUBLIC_CLASS).also {
+            val gate = gate(slots = 1, lowSlots = 1, lowWaitMS = 100)
+            val running = hold(gate, LOW_PRIORITY)
+            shouldThrow<Gate.Shed> { gate.withSlot(LOW_PRIORITY) {} }.reason shouldBe Gate.ShedReason.WAIT
+            gate.of(LOW_PRIORITY).also {
                 it.queued shouldBe 0
                 it.shed shouldBe 1
                 it.running shouldBe 1
             }
             running.finish()
-            gate.withSlot(PUBLIC_CLASS) { "admitted" } shouldBe "admitted"
+            gate.withSlot(LOW_PRIORITY) { "admitted" } shouldBe "admitted"
         }
         "should drop a waiter whose caller goes away" {
             val gate = gate(slots = 1)
-            val running = hold(gate, COURSE_CLASS)
-            val waiting = hold(gate, COURSE_CLASS)
-            gate.of(COURSE_CLASS).queued shouldBe 1
+            val running = hold(gate, HIGH_PRIORITY)
+            val waiting = hold(gate, HIGH_PRIORITY)
+            gate.of(HIGH_PRIORITY).queued shouldBe 1
             waiting.job.cancelAndJoin()
-            gate.of(COURSE_CLASS).queued shouldBe 0
+            gate.of(HIGH_PRIORITY).queued shouldBe 0
             running.finish()
             gate.snapshot().running shouldBe 0
         }
         "should free the slot when a job fails" {
             val gate = gate(slots = 1)
-            shouldThrow<IllegalStateException> { gate.withSlot(COURSE_CLASS) { error("failed") } }
+            shouldThrow<IllegalStateException> { gate.withSlot(HIGH_PRIORITY) { error("failed") } }
             gate.snapshot().running shouldBe 0
-            gate.withSlot(COURSE_CLASS) { "next" } shouldBe "next"
+            gate.withSlot(HIGH_PRIORITY) { "next" } shouldBe "next"
         }
         "should never run more jobs than slots under load" {
-            val gate = gate(slots = 3, publicSlots = 1, courseQueued = 1000, publicQueued = 1000)
+            val gate = gate(slots = 3, lowSlots = 1, highQueued = 1000, lowQueued = 1000)
             var most = 0
-            var mostPublic = 0
+            var mostLow = 0
             val lock = Any()
             (1..200).map { i ->
                 async {
-                    gate.withSlot(if (i % 2 == 0) COURSE_CLASS else PUBLIC_CLASS) {
+                    gate.withSlot(if (i % 2 == 0) HIGH_PRIORITY else LOW_PRIORITY) {
                         gate.snapshot().also { snapshot ->
                             synchronized(lock) {
                                 most = maxOf(most, snapshot.running)
-                                mostPublic = maxOf(mostPublic, snapshot.classes.first { it.name == PUBLIC_CLASS }.running)
+                                mostLow = maxOf(mostLow, snapshot.levels.first { it.name == LOW_PRIORITY }.running)
                             }
                         }
                         delay(1)
@@ -209,10 +227,10 @@ class TestGate : StringSpec() {
                 }
             }.forEach { it.await() }
             most shouldBe 3
-            mostPublic shouldBe 1
+            mostLow shouldBe 1
             gate.snapshot().also { snapshot ->
                 snapshot.running shouldBe 0
-                snapshot.classes.sumOf { it.admitted } shouldBe 200
+                snapshot.levels.sumOf { it.admitted } shouldBe 200
             }
         }
         "should answer 503 with Retry-After when the server sheds" {
@@ -220,7 +238,7 @@ class TestGate : StringSpec() {
             val originalRunJob = runJob
             val release = CompletableDeferred<Unit>()
             val started = CompletableDeferred<Unit>()
-            gate = gate(slots = 1, publicSlots = 1, publicQueued = 0)
+            gate = gate(slots = 1, lowSlots = 1, lowQueued = 0)
             runJob = {
                 started.complete(Unit)
                 release.await()
@@ -233,13 +251,13 @@ class TestGate : StringSpec() {
                     }
                     val running = launch { submit().status shouldBe HttpStatusCode.BadRequest }
                     started.await()
-                    submit("public").also { response ->
+                    submit("low").also { response ->
                         response.status shouldBe HttpStatusCode.ServiceUnavailable
                         response.headers["Retry-After"] shouldBe "1"
                         response.bodyAsText().also {
                             it shouldContain "\"error\":\"shed\""
                             it shouldContain "\"reason\":\"queue\""
-                            it shouldContain "\"requestClass\":\"public\""
+                            it shouldContain "\"priority\":\"low\""
                         }
                     }
                     // Health checks never wait on the gate.

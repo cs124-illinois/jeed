@@ -124,7 +124,22 @@ class Request(
         snippet = potentialSnippet
     }
 
-    fun check(): Request {
+    /**
+     * Fills in defaults and rejects a request that asks for more than it may have. [callerLimits] can only
+     * lower the server's limits.
+     */
+    @Suppress("LongMethod", "ComplexMethod")
+    fun check(callerLimits: CallerLimits = CallerLimits()): Request {
+        fun <T : Comparable<T>> capped(server: T, caller: T?) = if (caller != null && caller < server) caller else server
+        val timeoutLimit = capped(configuration[Limits.Execution.timeout], callerLimits.timeout)
+        val maxExtraThreadsLimit = capped(configuration[Limits.Execution.maxExtraThreads], callerLimits.maxExtraThreads)
+        val maxOutputLinesLimit = capped(configuration[Limits.Execution.maxOutputLines], callerLimits.maxOutputLines)
+        val maxIOBytesLimit = capped(configuration[Limits.Execution.maxIOBytes], callerLimits.maxIOBytes)
+        val lineCountLimit = capped(configuration[Limits.Plugins.lineCountLimit], callerLimits.lineCountLimit)
+        val memoryTotalLimit = capped(configuration[Limits.Plugins.memoryTotalLimit], callerLimits.memoryTotalLimit)
+        val memoryAllocationLimit =
+            capped(configuration[Limits.Plugins.memoryAllocationLimit], callerLimits.memoryAllocationLimit)
+
         @Suppress("MaxLineLength")
         if (defaultChecker != null) {
             if (Task.snippet in tasks && Task.checkstyle in tasks && defaultChecker!!.indentation != null) {
@@ -147,43 +162,48 @@ class Request(
             }.toSet()
         if (Task.execute in tasks) {
             arguments.execution.setDefaults(
-                configuration[Limits.Execution.timeout],
+                timeoutLimit,
                 defaultPermissions,
-                configuration[Limits.Execution.maxExtraThreads],
-                configuration[Limits.Execution.maxOutputLines],
-                configuration[Limits.Execution.maxIOBytes],
+                maxExtraThreadsLimit,
+                maxOutputLinesLimit,
+                maxIOBytesLimit,
                 configuration[Limits.Execution.ClassLoaderConfiguration.whitelistedClasses],
                 configuration[Limits.Execution.ClassLoaderConfiguration.blacklistedClasses],
                 configuration[Limits.Execution.ClassLoaderConfiguration.unsafeExceptions],
                 configuration[Limits.Execution.ClassLoaderConfiguration.blacklistedMethods],
             )
             arguments.plugins.setDefaults(
-                configuration[Limits.Plugins.lineCountLimit],
-                configuration[Limits.Plugins.memoryTotalLimit],
-                configuration[Limits.Plugins.memoryAllocationLimit],
+                lineCountLimit,
+                memoryTotalLimit,
+                memoryAllocationLimit,
             )
-            require(arguments.execution.timeout!! <= configuration[Limits.Execution.timeout]) {
-                "job timeout of ${arguments.execution.timeout} too long (> ${configuration[Limits.Execution.timeout]})"
+            require(arguments.execution.timeout!! <= timeoutLimit) {
+                "job timeout of ${arguments.execution.timeout} too long (> $timeoutLimit)"
             }
-            require(arguments.plugins.lineCountLimit!! <= configuration[Limits.Plugins.lineCountLimit]) {
+            require(arguments.plugins.lineCountLimit!! <= lineCountLimit) {
                 "job line count limit of ${arguments.plugins.lineCountLimit} too large " +
-                    "(> ${configuration[Limits.Plugins.lineCountLimit]})"
+                    "(> $lineCountLimit)"
             }
-            require(arguments.plugins.memoryTotalLimit!! <= configuration[Limits.Plugins.memoryTotalLimit]) {
+            require(arguments.plugins.memoryTotalLimit!! <= memoryTotalLimit) {
                 "job memory total allocation limit of ${arguments.plugins.memoryTotalLimit} too large " +
-                    "(> ${configuration[Limits.Plugins.memoryTotalLimit]})"
+                    "(> $memoryTotalLimit)"
             }
-            require(arguments.plugins.memoryAllocationLimit!! <= configuration[Limits.Plugins.memoryAllocationLimit]) {
+            require(arguments.plugins.memoryAllocationLimit!! <= memoryAllocationLimit) {
                 "job memory per allocation limit of ${arguments.plugins.memoryAllocationLimit} too large " +
-                    "(> ${configuration[Limits.Plugins.memoryAllocationLimit]})"
+                    "(> $memoryAllocationLimit)"
             }
-            require(arguments.execution.maxExtraThreads!! <= configuration[Limits.Execution.maxExtraThreads]) {
+            require(arguments.execution.maxExtraThreads!! <= maxExtraThreadsLimit) {
                 "job maxExtraThreads of ${arguments.execution.maxExtraThreads} is too large " +
-                    "(> ${configuration[Limits.Execution.maxExtraThreads]}"
+                    "(> $maxExtraThreadsLimit"
             }
-            require(arguments.execution.maxOutputLines!! <= configuration[Limits.Execution.maxOutputLines]) {
+            if (callerLimits.maxIOBytes != null) {
+                require(arguments.execution.maxIOBytes!! <= maxIOBytesLimit) {
+                    "job maxIOBytes of ${arguments.execution.maxIOBytes} is too large (> $maxIOBytesLimit)"
+                }
+            }
+            require(arguments.execution.maxOutputLines!! <= maxOutputLinesLimit) {
                 "job maxOutputLines of ${arguments.execution.maxOutputLines} is too large " +
-                    "(> ${configuration[Limits.Execution.maxOutputLines]}"
+                    "(> $maxOutputLinesLimit"
             }
             val allowedPermissions =
                 configuration[Limits.Execution.permissions].map { permissionJson ->
