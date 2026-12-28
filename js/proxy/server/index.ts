@@ -16,9 +16,46 @@ const fetch = retryBuilder(originalFetch)
 
 const BACKEND = String.check(process.env.JEED_SERVER)
 
+// The request log is diagnostics, so it must never delay or fail a run. The client connects on first use rather than
+// before the server listens, every operation gives up after MONGODB_TIMEOUT_MS, and at most MONGODB_MAX_IN_FLIGHT
+// writes are pending at once: past that, entries are dropped rather than queued, so a stalled database cannot grow the
+// heap without limit. Failures are counted in the status rather than thrown.
+const MONGODB_TIMEOUT_MS = process.env.MONGODB_TIMEOUT_MS ? parseInt(process.env.MONGODB_TIMEOUT_MS) : 5000
+const MONGODB_MAX_IN_FLIGHT = process.env.MONGODB_MAX_IN_FLIGHT ? parseInt(process.env.MONGODB_MAX_IN_FLIGHT) : 1000
 const { database } = String.guard(process.env.MONGODB) ? mongodbUri.parse(process.env.MONGODB) : { database: undefined }
-const client = String.guard(process.env.MONGODB) ? MongoClient.connect(process.env.MONGODB) : undefined
-const _collection = client?.then((c) => c.db(database).collection(process.env.MONGODB_COLLECTION || "jeed"))
+const collection = String.guard(process.env.MONGODB)
+  ? new MongoClient(process.env.MONGODB, { timeoutMS: MONGODB_TIMEOUT_MS })
+      .db(database)
+      .collection(process.env.MONGODB_COLLECTION || "jeed")
+  : undefined
+const LOGGING = { inFlight: 0, logged: 0, failed: 0, dropped: 0 }
+const logRequest = (entry: Record<string, unknown>) => {
+  if (collection === undefined) {
+    return
+  }
+  if (LOGGING.inFlight >= MONGODB_MAX_IN_FLIGHT) {
+    LOGGING.dropped++
+    return
+  }
+  LOGGING.inFlight++
+  collection
+    .insertOne(entry)
+    .then(() => {
+      LOGGING.logged++
+    })
+    .catch((err) => {
+      if (LOGGING.failed++ === 0 || LOGGING.failed % 100 === 0) {
+        console.error(`Request log write failed (${LOGGING.failed} so far): ${err}`)
+      }
+    })
+    .finally(() => {
+      LOGGING.inFlight--
+    })
+}
+
+// How long the status endpoint waits for the backend. Without a limit a hung backend hangs this proxy's own status.
+const STATUS_TIMEOUT_MS = process.env.STATUS_TIMEOUT_MS ? parseInt(process.env.STATUS_TIMEOUT_MS) : 2000
+const STATUS_RETRY_DELAY_MS = 1000
 const validDomains = process.env.VALID_DOMAINS?.split(",").map((s) => s.trim())
 
 const router = new Router<Record<string, unknown>, { email?: string }>()
@@ -36,30 +73,43 @@ const STATUS = Object.assign(
     port: PORT,
   },
   audience ? { audience } : null,
-  { mongoDB: client !== undefined },
+  { mongoDB: collection !== undefined, logging: LOGGING },
 )
-const getStatus = async (retries = 0) => {
+const fetchBackendStatus = async () => {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), STATUS_TIMEOUT_MS)
   try {
-    return {
-      ...STATUS,
-      status: ServerStatus.check(
-        await fetch(BACKEND, {
-          retries,
-          retryOn: (attempt, _, response) => (response?.status === 200 ? false : attempt < retries),
-        }).then((r) => r.json()),
-      ),
-    }
+    const response = await originalFetch(BACKEND, { signal: controller.signal })
+    return response.status === 200 ? ServerStatus.check(await response.json()) : undefined
   } catch (err) {
-    return { ...STATUS }
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+const getStatus = async (retries = 0) => {
+  for (let attempt = 0; ; attempt++) {
+    const status = await fetchBackendStatus()
+    if (status !== undefined) {
+      return { ...STATUS, status }
+    }
+    if (attempt >= retries) {
+      return { ...STATUS }
+    }
+    await new Promise((resolve) => setTimeout(resolve, STATUS_RETRY_DELAY_MS))
   }
 }
 
 router.get("/", async (ctx: Context) => {
   ctx.body = await getStatus()
 })
+// For Kubernetes probes: answers from this proxy alone, so a slow or hung backend cannot take the proxy out of
+// rotation or get it restarted.
+router.get("/health", async (ctx: Context) => {
+  ctx.body = { ok: true }
+})
 router.post("/", async (ctx: Context) => {
   const start = new Date()
-  const collection = await _collection
   const request = Request.check(ctx.request.body)
   let response: Response
   try {
@@ -78,7 +128,7 @@ router.post("/", async (ctx: Context) => {
     })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   } catch (err: any) {
-    collection?.insertOne({
+    logRequest({
       succeeded: false,
       ...request,
       start,
@@ -92,7 +142,7 @@ router.post("/", async (ctx: Context) => {
     return ctx.throw(400, err)
   }
   ctx.body = response
-  collection?.insertOne({
+  logRequest({
     succeeded: true,
     ...response,
     start,
@@ -133,7 +183,7 @@ const server = new Koa({ proxy: true })
     // eslint-disable-next-line no-useless-catch
     try {
       await next()
-      if (ctx.request.path !== "/") {
+      if (ctx.request.path !== "/" && ctx.request.path !== "/health") {
         STATUS.heartbeat = new Date()
       }
     } catch (err) {
@@ -178,7 +228,6 @@ const server = new Koa({ proxy: true })
   .use(router.allowedMethods())
 
 Promise.resolve().then(async () => {
-  await _collection
   console.log("Restart")
   getStatus(process.env.STARTUP_RETRY_COUNT ? parseInt(process.env.STARTUP_RETRY_COUNT) : 32).then((s) => {
     console.log(s)

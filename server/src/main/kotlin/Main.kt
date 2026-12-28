@@ -4,6 +4,7 @@ package edu.illinois.cs.cs125.jeed.server
 
 import com.beyondgrader.resourceagent.Agent
 import com.beyondgrader.resourceagent.StaticFailureDetection
+import edu.illinois.cs.cs125.jeed.core.Sandbox.SandboxContainmentFailure
 import edu.illinois.cs.cs125.jeed.core.VERSION
 import edu.illinois.cs.cs125.jeed.core.configureJeedLogging
 import edu.illinois.cs.cs125.jeed.core.getStackTraceAsString
@@ -30,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import sun.misc.Signal
+import sun.misc.SignalHandler
 import java.lang.management.ManagementFactory
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
@@ -64,6 +66,10 @@ private val requestCounter = AtomicLong(0)
 private val startTime = Instant.now()
 
 val currentStatus = Status()
+
+// Seams for tests: how a checked request runs, and how the server stops after a containment failure.
+internal var runJob: suspend (Request) -> Response = { it.run() }
+internal var terminateAfterContainmentFailure: () -> Unit = { exitProcess(-1) }
 
 private fun getMemoryInfo(): String {
     val runtime = Runtime.getRuntime()
@@ -107,6 +113,9 @@ private fun logDetailedStatus(reason: String) {
 }
 
 private fun setupSignalHandlers() {
+    // Signal.handle replaces the JVM's own handler, which is what starts an orderly exit. Keep the
+    // previous handlers and call them after logging, so SIGTERM from Kubernetes still stops the server.
+    val previousHandlers = mutableMapOf<String, SignalHandler>()
     val handler: (Signal) -> Unit = { signal ->
         logger.error { "SIGNAL RECEIVED: ${signal.name} (${signal.number})" }
         logDetailedStatus("SIGNAL-${signal.name}")
@@ -118,11 +127,13 @@ private fun setupSignalHandlers() {
                 logger.error { "  ${thread.name} (${thread.state}): ${stackTrace.firstOrNull()}" }
             }
         }
+        previousHandlers[signal.name]?.takeIf { it != SignalHandler.SIG_IGN }?.handle(signal)
     }
 
     try {
-        Signal.handle(Signal("TERM"), handler)
-        Signal.handle(Signal("INT"), handler)
+        for (name in listOf("TERM", "INT")) {
+            previousHandlers[name] = Signal.handle(Signal(name), handler)
+        }
         logger.info { "Signal handlers registered for SIGTERM and SIGINT" }
     } catch (e: Exception) {
         logger.warn { "Could not register signal handlers: ${e.message}" }
@@ -176,7 +187,7 @@ fun Application.jeed() {
 
             try {
                 val runStart = System.currentTimeMillis()
-                val result = job.run()
+                val result = runJob(job)
                 val runTime = System.currentTimeMillis() - runStart
                 currentStatus.lastRequest = Instant.now()
 
@@ -199,6 +210,17 @@ fun Application.jeed() {
                         exitProcess(-1)
                     }
                 }
+            } catch (e: SandboxContainmentFailure) {
+                // The sandbox could not stop the task's threads. They keep running for the life of the JVM, holding
+                // CPU and their class loader, and nothing will try again. SandboxContainmentFailure is a Throwable, not
+                // an Exception, so without this it would escape to Ktor as a 500 and the pod would keep serving.
+                logger.error { "REQUEST $requestId: sandbox containment failed, terminating: ${e.message}" }
+                logger.error { e.getStackTraceAsString() }
+                call.respondText(
+                    "Sandbox containment failed; this server is restarting",
+                    status = HttpStatusCode.ServiceUnavailable,
+                )
+                terminateAfterContainmentFailure()
             } catch (e: Exception) {
                 val totalTime = System.currentTimeMillis() - requestStart
                 logger.warn { "REQUEST $requestId: failed after ${totalTime}ms" }

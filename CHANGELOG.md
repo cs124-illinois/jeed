@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026.12.1
+
+### Fixed
+
+- The server now exits when the sandbox cannot stop a finished task's threads. It answers that
+  request with `503`, and exits so the pod restarts. `SandboxContainmentFailure` is a `Throwable`,
+  not an `Exception`, so it used to escape the request handler as a `500` while the server kept
+  serving. The task's unstoppable threads kept running, and its class loader stayed loaded, for
+  the life of the JVM.
+- `Sandbox.release` now stops a task's threads outside the global `Sandbox` lock. Stopping threads
+  that resist can take seconds, up to about 26 s with four extra threads. Until now no other task in
+  the JVM could start or finish during that time.
+- The server now exits on `SIGTERM` and `SIGINT`. Its signal handlers, which log status and a
+  thread dump, replaced the JVM's own handlers instead of running before them. The server ignored
+  the signal, so Kubernetes killed it only when the termination grace period ran out.
+- The proxy no longer exits when a MongoDB request-log write fails. The write's rejection was
+  unhandled, and the proxy's `unhandledRejection` handler exits. The proxy also no longer waits for
+  MongoDB before it starts listening, which made it crash-loop for as long as MongoDB was
+  unreachable. Log writes now time out after `MONGODB_TIMEOUT_MS` (default 5000). At most
+  `MONGODB_MAX_IN_FLIGHT` (default 1000) are pending, and entries past that are dropped. Failures
+  are counted under `logging` in the proxy's status rather than thrown.
+- The proxy's status endpoint (`GET /`) now gives up on the backend after `STATUS_TIMEOUT_MS`
+  (default 2000) instead of hanging with it.
+
+### Added
+
+- `GET /health` on the proxy, which answers from the proxy alone, for Kubernetes probes. Probing
+  `GET /` made a slow backend take the proxy out of rotation, and a hung one got it restarted.
+
 ## 2026.12.0
 
 ### Changed

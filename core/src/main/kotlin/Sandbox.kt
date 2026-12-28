@@ -910,13 +910,28 @@ object Sandbox {
         return ConfinedTask(sandboxedClassLoader, callable, sandboxControl, executionArguments)
     }
 
-    @Synchronized
+    /** Test seam: runs just before a released task's threads are stopped, outside the Sandbox lock. */
+    @Volatile
+    internal var beforeThreadGroupShutdown: ((ThreadGroup) -> Unit)? = null
+
+    /**
+     * Stops the task's threads, then finishes the release under the Sandbox lock. Stopping threads that resist can
+     * take seconds (see [shutDownThreadGroup]), and it touches only this task's own state, so it runs outside the lock:
+     * holding the lock for it would keep every other task in the JVM from starting or finishing in the meantime. If
+     * the threads cannot be stopped, [shutDownThreadGroup] throws and the task is never marked released, as before.
+     */
     private fun <T> release(confinedTask: ConfinedTask<T>) {
         require(!confinedTask.released) { "thread group is already released" }
 
         confinedTask.shuttingDown = true
 
+        beforeThreadGroupShutdown?.invoke(confinedTask.threadGroup)
         shutDownThreadGroup(confinedTask.threadGroup)
+        finishRelease(confinedTask)
+    }
+
+    @Synchronized
+    private fun <T> finishRelease(confinedTask: ConfinedTask<T>) {
         recordUnfinishedLines(confinedTask)
 
         confinedTask.pluginData.forEach { (plugin, data) ->
