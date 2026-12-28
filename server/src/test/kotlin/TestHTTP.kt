@@ -706,7 +706,7 @@ class Main {
     "contents": "
 public class Main {
 public static void main() {
-    {{ contents }}}
+    {{{ contents }}
 }
 }"
   }

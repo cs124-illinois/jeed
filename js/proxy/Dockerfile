@@ -1,6 +1,6 @@
 # Pinned deliberately, so bump the patch with each release: a pinned tag never picks up a fixed
 # node on rebuild. The apk upgrade below covers the OS packages either way.
-FROM node:24.21.0-alpine3.24
+FROM node:24.24.0-alpine3.24
 
 # apk upgrade picks up OS package fixes published since the base image was cut -- the
 # base is always at least a little older than the newest openssl/musl. docker:push builds

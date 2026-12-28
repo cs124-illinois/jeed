@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2026.12.2
 
 ### Added
 
@@ -27,6 +27,29 @@
 - Per-caller limits. A caller's `limits` (`timeout`, `maxExtraThreads`, `maxOutputLines`,
   `maxIOBytes`, `lineCountLimit`, `memoryTotalLimit`, `memoryAllocationLimit`) lower the server's
   `LIMITS_*` values for that caller's requests, as both default and cap. They can't raise them.
+- A request whose caller hangs up while it waits for a slot loses its place, so abandoned work doesn't
+  run ahead of work somebody is waiting for. A job that has started runs on.
+- `GET /metrics` on the server, in the Prometheus text format: requests by caller, priority and
+  outcome (`jeed_requests_total`), queue wait and run time, running and queued jobs by priority,
+  readiness, draining, the oldest job's age, unauthorized requests, cache-poisoning events, and JVM
+  heap, threads and loaded classes.
+- The proxy sends the backend a bearer token (`JEED_TOKEN`) and a priority level, set separately for
+  signed-in and signed-out users (`PRIORITY_SIGNED_IN`, `PRIORITY_SIGNED_OUT`). Unset, it sends
+  neither. It never forwards `Authorization` or `X-Request-Priority` from a browser.
+- Per-user limits in the proxy, keyed by email for signed-in users and by client address (the /64
+  for IPv6) for everyone else. A signed-in user may have 1 request at the backend and 2 waiting, at
+  30 a minute after a burst of 10; a signed-out address 2, 8, 60 and 20 (`SIGNED_IN_*` and
+  `SIGNED_OUT_*`: `RUNNING`, `QUEUED`, `RATE_PER_MINUTE`, `BURST`). Past a limit the proxy answers
+  `429` with `Retry-After` and `{"error":"limited","reason":"queue"|"rate"|"penalty"}`. A key refused
+  more than 20 times in a minute is refused outright for the next minute. `USER_LIMITS=off` disables
+  all of it.
+- The proxy takes the client address from the `X-Real-IP` header (`CLIENT_ADDRESS_HEADER`), which
+  whatever sits in front of it must overwrite. It used the leftmost `X-Forwarded-For` entry, which
+  the client controls.
+- The proxy gives the backend `BACKEND_TIMEOUT_MS` (default 30000) and then answers `504`, and stops
+  waiting when the browser disconnects.
+- `JeedError` in `@cs124/jeed-react`. A failed run now throws it rather than the response text. It
+  carries `status`, `retryAfterSeconds` and `reason`, and converts to a string as the text did.
 - `GET /ready` on the server, a readiness check driven by a watchdog, separate from `/version`, which
   stays the liveness check. It fails with `503` when every slot is held by a job older than 10 s, when
   any job is older than 30 s, or while the server drains. The body reports the running jobs, the oldest
@@ -41,6 +64,17 @@
 
 ### Changed
 
+- The proxy passes a backend's `429` and `503` through to the browser with `Retry-After` and the JSON
+  body. It used to turn every backend failure into a `400`. A backend that refuses the proxy's token
+  becomes a `502`.
+- The proxy retries a run only when the backend can't be reached or is draining (`BACKEND_ATTEMPTS`,
+  default 3), never when it is busy. `fetch-retry` is gone.
+- `@cs124/jeed-react` no longer reports the server as disconnected after a `429` or `503`.
+- Updated dependencies: Gradle 9.9.4, KSP 2.3.16, Ktor 3.6.3, Netty 4.2.22, Jackson 2.23.1, checkstyle
+  14.6.0, handlebars 4.6.1, classgraph 4.8.202, kotest 6.3.0, kotlinter 6.0.0, and in the proxy
+  `@koa/router` 16, the MongoDB driver 8, koa 3.3.1, jose 6.3.1 and Node 24.24.0. Kotlin stays at
+  2.4.21, TypeScript at 5.9.3 (typescript-eslint doesn't support 7) and sass at 1.x (Next 15 needs
+  its legacy API).
 - Jobs run on their own threads (`jeed-job-N`), not on Netty's call threads. A long compile used to
   stall every other connection on the same event loop, health probes included.
 - `SIGTERM` drains the server before it exits, so requests in flight during a rollout finish instead
@@ -49,6 +83,11 @@
   drain the server instead of exiting at once, so other requests in flight finish. New requests
   during such a drain get `503` with `Retry-After: 1` and `{"error":"draining",...}`, since that JVM
   is broken.
+
+### Removed
+
+- The proxy's `RATE_LIMIT_MS` limit of one request per 10 ms per address, which limited nothing. The
+  per-user limits replace it.
 
 ## 2026.12.1
 
