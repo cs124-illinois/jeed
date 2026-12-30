@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `GET /metrics` on the proxy, in the Prometheus text format. `jeed_proxy_requests_total` counts
+  requests by `user` (`signed_in` or `signed_out`) and `outcome` (`ok`, `refused`, `error`,
+  `abandoned`). `jeed_proxy_refused_total` counts refusals by `user` and `reason`: `queue`, `rate` and
+  `penalty` for the per-user limits, which no backend ever sees, then `backend_429`, `backend_503`,
+  `timeout` and `misconfigured`. Also `jeed_proxy_log_writes_total` by outcome, and the gauges
+  `jeed_proxy_limiter_keys` and `jeed_proxy_log_writes_in_flight`. No label carries an email or an
+  address. Unlike `GET /`, it does not call the backend. Counters are per process.
+
 ## 2026.12.4
 
 ### Changed

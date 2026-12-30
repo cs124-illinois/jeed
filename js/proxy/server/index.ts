@@ -10,6 +10,7 @@ import { MongoClient } from "mongodb"
 import mongodbUri from "mongodb-uri"
 import { String } from "runtypes"
 import { Abandoned, addressKey, Limited, Limiter, Limits } from "./limiter"
+import { Metrics } from "./metrics"
 
 const BACKEND = String.check(process.env.JEED_SERVER)
 
@@ -26,12 +27,16 @@ const collection = String.guard(process.env.MONGODB)
       .collection(process.env.MONGODB_COLLECTION || "jeed")
   : undefined
 const LOGGING = { inFlight: 0, logged: 0, failed: 0, dropped: 0 }
+const metrics = new Metrics()
+const countLogWrite = (outcome: "logged" | "failed" | "dropped") =>
+  metrics.count("jeed_proxy_log_writes_total", "Request log writes, by outcome.", { outcome })
 const logRequest = (entry: Record<string, unknown>) => {
   if (collection === undefined) {
     return
   }
   if (LOGGING.inFlight >= MONGODB_MAX_IN_FLIGHT) {
     LOGGING.dropped++
+    countLogWrite("dropped")
     return
   }
   LOGGING.inFlight++
@@ -39,8 +44,10 @@ const logRequest = (entry: Record<string, unknown>) => {
     .insertOne(entry)
     .then(() => {
       LOGGING.logged++
+      countLogWrite("logged")
     })
     .catch((err) => {
+      countLogWrite("failed")
       if (LOGGING.failed++ === 0 || LOGGING.failed % 100 === 0) {
         console.error(`Request log write failed (${LOGGING.failed} so far): ${err}`)
       }
@@ -159,6 +166,15 @@ router.get("/", async (ctx: Context) => {
 router.get("/health", async (ctx: Context) => {
   ctx.body = { ok: true }
 })
+// For Prometheus. Requests this proxy refuses for a per-user limit never reach a backend, so this is the only place
+// they are counted. Like /health, it answers from this proxy alone.
+router.get("/metrics", async (ctx: Context) => {
+  ctx.type = "text/plain; version=0.0.4; charset=utf-8"
+  ctx.body = metrics.render([
+    { name: "jeed_proxy_limiter_keys", help: "Users and addresses the limiter is tracking.", value: limiter.size },
+    { name: "jeed_proxy_log_writes_in_flight", help: "Request log writes pending.", value: LOGGING.inFlight },
+  ])
+})
 // A refusal to hand to the browser as it is: its status, when to try again, and a JSON body saying why.
 class Refusal extends Error {
   constructor(
@@ -254,6 +270,19 @@ router.post("/", async (ctx: Context) => {
   const key = signedIn ? `u:${ctx.email.trim().toLowerCase()}` : `a:${addressKey(ip)}`
   const priority = signedIn ? PRIORITY_SIGNED_IN : PRIORITY_SIGNED_OUT
   const run = () => runOnBackend(request, priority, controller.signal)
+  const user = signedIn ? "signed_in" : "signed_out"
+  const finished = (outcome: "ok" | "refused" | "error" | "abandoned") =>
+    metrics.count("jeed_proxy_requests_total", "Requests, by whether the user was signed in and outcome.", {
+      user,
+      outcome,
+    })
+  const refused = (reason: string) => {
+    finished("refused")
+    metrics.count("jeed_proxy_refused_total", "Requests refused, by whether the user was signed in and reason.", {
+      user,
+      reason,
+    })
+  }
 
   let response: Response
   try {
@@ -265,21 +294,27 @@ router.post("/", async (ctx: Context) => {
     let refusal: Refusal | undefined
     if (err instanceof Limited) {
       REFUSED.limited++
+      refused(err.reason)
       refusal = new Refusal(429, err.retryAfterSeconds, { error: "limited", reason: err.reason })
     } else if (err instanceof Refusal) {
       if (err.status === 429) {
         REFUSED.backend429++
+        refused("backend_429")
       } else if (err.status === 503) {
         REFUSED.backend503++
+        refused("backend_503")
       } else {
         REFUSED.unauthorized++
+        refused("misconfigured")
       }
       refusal = err
     } else if (timedOut) {
       REFUSED.timedOut++
+      refused("timeout")
       refusal = new Refusal(504, undefined, { error: "timeout" })
     } else if (err instanceof Abandoned || controller.signal.aborted) {
       // The browser left. Nobody is there to answer.
+      finished("abandoned")
       return
     }
     if (refusal !== undefined) {
@@ -296,6 +331,7 @@ router.post("/", async (ctx: Context) => {
           : refusal.body
       return
     }
+    finished("error")
     logRequest({ succeeded: false, ...request, err, ...logged() })
     return ctx.throw(400, err)
   } finally {
@@ -303,6 +339,7 @@ router.post("/", async (ctx: Context) => {
     ctx.res.off("close", onClose)
   }
   ctx.body = response
+  finished("ok")
   logRequest({ succeeded: true, ...response, ...logged() })
 })
 
@@ -334,7 +371,7 @@ const server = new Koa({ proxy: true })
     // eslint-disable-next-line no-useless-catch
     try {
       await next()
-      if (ctx.request.path !== "/" && ctx.request.path !== "/health") {
+      if (!["/", "/health", "/metrics"].includes(ctx.request.path)) {
         STATUS.heartbeat = new Date()
       }
     } catch (err) {
